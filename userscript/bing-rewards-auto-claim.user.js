@@ -235,7 +235,7 @@
   }
 
   function isAfterBeijingRunTime(date = new Date()) {
-    return new Date(date.getTime() + 8 * 60 * 60 * 1000).getUTCHours() >= 9;
+    return new Date(date.getTime() + 8 * 60 * 60 * 1000).getUTCHours() >= 8;
   }
 
   function inferCompleted(searchable) {
@@ -3005,7 +3005,7 @@
     return `
       <div class="brac-body">
         <header><div><small>BING REWARDS v${VERSION}</small><h1>简单积分领取</h1></div><span data-role="status">尚未运行</span></header>
-        <div class="brac-schedule"><span>每日首次访问自动执行</span><strong>北京时间 09:00 后</strong></div>
+        <div class="brac-schedule"><span>每日首次访问自动执行</span><strong>北京时间 08:00 后</strong></div>
         <p>搜索打卡自动使用随机字符串，无需设置。最后进行 20 次每日搜索，随机停顿 8–15 秒，搜索词来自页面。</p>
         <button class="brac-run" data-role="run" type="button">立即领取</button>
         <section class="brac-progress" data-role="progress" hidden><small data-role="progress-meta"></small><strong data-role="progress-title"></strong></section>
@@ -3108,7 +3108,7 @@
     attempt();
     const shifted = new Date(Date.now() + 8 * 60 * 60 * 1000);
     const next = new Date(shifted);
-    next.setUTCHours(9, 0, 0, 0);
+    next.setUTCHours(8, 0, 0, 0);
     if (next <= shifted) next.setUTCDate(next.getUTCDate() + 1);
     setTimeout(attempt, next.getTime() - shifted.getTime());
   }

@@ -1,5 +1,5 @@
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
-const RUN_HOUR = 9;
+const RUN_HOUR = 8;
 
 function shiftedBeijingDate(date) {
   return new Date(date.getTime() + BEIJING_OFFSET_MS);

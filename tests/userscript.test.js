@@ -387,3 +387,9 @@ test("userscript preserves verified puzzle completion after Bing redirects away"
   assert.equal(state.phase, "rescan-dashboard");
   assert.equal(runtime.location.href, "https://rewards.bing.com/dashboard");
 });
+
+test("userscript checks the 08:00 Beijing automatic run boundary", () => {
+  const api = loadApi();
+  assert.equal(api.isAfterBeijingRunTime(new Date("2026-08-04T23:59:59.000Z")), false);
+  assert.equal(api.isAfterBeijingRunTime(new Date("2026-08-05T00:00:00.000Z")), true);
+});
