@@ -1,4 +1,5 @@
 import { getSearchStreakProgress } from "./search-streak.js";
+import { isExploreSearchEntry } from "./explore-search.js";
 
 const COMPLEX_TASK_PATTERNS = [
   /每日搜索|daily\s+search|(?:完成|进行|需要|只需)\s*\d+\s*(?:次|个)?\s*(?:搜索|search(?:es)?)|\d+\s*(?:次|个)?\s*(?:搜索|search(?:es)?)/i,
@@ -15,6 +16,7 @@ const COMPLEX_TASK_PATTERNS = [
 ];
 
 const COMPLETED_PATTERN = /已完成|已领取|completed|claimed/i;
+const LOCKED_PATTERN = /明天解[锁鎖]|明日解[鎖锁]|unlocks?\s+tomorrow|将于.+解[锁鎖]|將於.+解[鎖锁]|即将解[锁鎖]|即將解[鎖锁]/i;
 const CLICK_ONLY_PATTERN = /(?:点击|打开|访问).{0,12}(?:即可)?(?:完成|获得|领取|查看)|click.{0,12}(?:complete|earn|view)/i;
 const PROGRESS_PATTERN = /\d+\s*\/\s*\d+/;
 const SUPPORTED_KINDS = new Set(["link", "button"]);
@@ -75,6 +77,8 @@ export function analyzeEntryFeatures(entry) {
   const trustedDestination = navigationOnly && isTrustedDestination(url);
   const imagePuzzle = trustedDestination && /^\/spotlight\/imagepuzzle\/?$/i.test(new URL(url).pathname);
   const searchStreakProgress = getSearchStreakProgress(entry);
+  const exploreSearch = isExploreSearchEntry(entry);
+  const locked = LOCKED_PATTERN.test(visibleContent);
   const completed = (searchStreakProgress?.current >= 1) || (signals.completed ?? inferCompleted(searchable));
   const hasProgress = signals.hasProgress ?? PROGRESS_PATTERN.test(searchable);
   const clickOnlyCue = signals.clickOnlyCue ?? (
@@ -115,6 +119,8 @@ export function analyzeEntryFeatures(entry) {
     trustedDestination,
     imagePuzzle,
     searchStreakProgress,
+    exploreSearch,
+    locked,
     puzzleTask,
     opensNewTab,
     interactiveQuiz,
@@ -135,7 +141,7 @@ export function classifyEntry(entry) {
   const features = analyzeEntryFeatures(entry);
   const { rewardPoints } = features;
 
-  if (entry.disabled) {
+  if (entry.disabled || features.locked) {
     return { decision: "SKIPPED", reason: "DISABLED", rewardPoints };
   }
 
@@ -153,6 +159,10 @@ export function classifyEntry(entry) {
 
   if (features.searchStreakProgress?.current === 0) {
     return { decision: "ELIGIBLE", reason: "SEARCH_STREAK", rewardPoints };
+  }
+
+  if (features.exploreSearch && features.hasRewardSignal) {
+    return { decision: "ELIGIBLE", reason: "EXPLORE_SEARCH", rewardPoints };
   }
 
   if (features.interactiveQuiz && !features.dailyActivityLink) {

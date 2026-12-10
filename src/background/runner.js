@@ -3,6 +3,7 @@ import { summarizeResults } from "./results.js";
 import { classifyEntry } from "../shared/task-policy.js";
 import { rememberTask, taskMemoryKey } from "../shared/task-memory.js";
 import { createRandomSearchQuery } from "../shared/search-query.js";
+import { extractExploreSearchQueries } from "../shared/explore-search.js";
 import { normalizeDailySearchProgress } from "../shared/daily-search.js";
 
 function serializeError(error) {
@@ -170,8 +171,14 @@ export function createClaimRunner({
 
         try {
           if (recognition.reason === "SEARCH_STREAK") searchStreakAttempted = true;
-          const actionContext = recognition.reason === "SEARCH_STREAK"
-            ? { ...context, searchQuery: createRandomSearchQuery() } : context;
+          let actionContext = context;
+          if (recognition.reason === "SEARCH_STREAK") {
+            actionContext = { ...context, searchQuery: createRandomSearchQuery() };
+          } else if (recognition.reason === "EXPLORE_SEARCH") {
+            const exploreQueries = extractExploreSearchQueries(entry);
+            if (exploreQueries.length === 0) throw new Error("EXPLORE_SEARCH_QUERY_UNAVAILABLE");
+            actionContext = { ...context, exploreQueries };
+          }
           const actionResult = entry.kind === "link"
             ? await driver.executeLink(entry, actionContext)
             : await driver.executeButton(entry, actionContext);

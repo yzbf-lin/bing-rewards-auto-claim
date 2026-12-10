@@ -1,4 +1,5 @@
 import {
+  activateExploreCard,
   activateRewardsLink,
   activateRewardsButton,
   collectDashboardEntries,
@@ -8,6 +9,7 @@ import {
 import { solveImagePuzzle } from "../content/image-puzzle.js";
 import { activateSearchStreakLink, submitBingSearch } from "../content/search-actions.js";
 import { getSearchStreakProgress } from "../shared/search-streak.js";
+import { extractExploreSearchQueries, isExploreSearchEntry } from "../shared/explore-search.js";
 import { analyzeEntryFeatures } from "../shared/task-policy.js";
 import { beijingDateKey } from "./scheduler.js";
 import {
@@ -244,6 +246,118 @@ export function createChromeDriver({
     throw new Error("SEARCH_STREAK_NOT_CONFIRMED");
   };
 
+  const completeExploreSearch = async (entry, {
+    sourceTab,
+    sourceUrl,
+    collector,
+    collectorArgs = [],
+    queries,
+    targetTabId,
+    consumeOpenedTab,
+  }) => {
+    const findCard = async () => {
+      const refreshed = await collectOnce(sourceTab.id, collector, collectorArgs);
+      const candidates = refreshed.entries.filter((candidate) =>
+        candidate.section === entry.section &&
+        candidate.title === entry.title &&
+        candidate.kind === "link",
+      );
+      return candidates.length === 1 ? candidates[0] : null;
+    };
+
+    let currentCard = await findCard();
+    if (!currentCard) throw new Error("LINK_NOT_UNIQUE");
+    if (currentCard.disabled) throw new Error("EXPLORE_SEARCH_UNAVAILABLE");
+    if (currentCard.signals?.completed === true) {
+      return { finalUrl: sourceUrl, reason: "EXPLORE_SEARCH_COMPLETED" };
+    }
+
+    for (let queryIndex = 0; queryIndex < queries.length; queryIndex += 1) {
+      const query = queries[queryIndex];
+      if (queryIndex > 0) {
+        currentCard = await findCard();
+        if (!currentCard) throw new Error("EXPLORE_SEARCH_NOT_CONFIRMED");
+        if (currentCard.disabled) throw new Error("EXPLORE_SEARCH_UNAVAILABLE");
+        if (currentCard.signals?.completed === true) {
+          return { finalUrl: sourceUrl, reason: "EXPLORE_SEARCH_COMPLETED" };
+        }
+      }
+
+      const activation = await executeRewardsScript({
+        target: { tabId: sourceTab.id },
+        func: activateExploreCard,
+        args: [currentCard.id],
+      });
+      const activationResult = activation?.[0]?.result;
+      if (!activationResult?.activated) throw new Error("EXPLORE_SEARCH_ACTIVATION_FAILED");
+      await delay(settleDelayMs);
+
+      const extraTabId = consumeOpenedTab();
+      if (extraTabId) await removeTab(extraTabId);
+
+      const destinationUrl = activationResult.url ?? currentCard.url ?? entry.url;
+      const bingTab = await navigateExistingTab(sourceTab.id, destinationUrl, Boolean(targetTabId));
+      if (!canScriptRewardsPage(bingTab.url) ||
+          (bingTab.pendingUrl && !canScriptRewardsPage(bingTab.pendingUrl)) ||
+          new URL(bingTab.url).hostname === "rewards.bing.com") {
+        throw new Error("EXPLORE_SEARCH_NAVIGATION_NOT_CONFIRMED");
+      }
+
+      const searchResultTab = await waitForTabLoaded(sourceTab.id, {
+        previousUrl: bingTab.url,
+        navigate: async () => {
+          const results = await executeRewardsScript({
+            target: { tabId: sourceTab.id },
+            func: submitBingSearch,
+            args: [query, { forceFullNavigation: true }],
+          });
+          if (!results?.[0]?.result?.submitted) throw new Error("SEARCH_SUBMIT_FAILED");
+        },
+      });
+      if (!canScriptRewardsPage(searchResultTab.url) ||
+          (searchResultTab.pendingUrl && !canScriptRewardsPage(searchResultTab.pendingUrl))) {
+        throw new Error("SCRIPTING_PAGE_UNSUPPORTED");
+      }
+      const searchResultUrl = new URL(searchResultTab.url);
+      const resultQueries = searchResultUrl.searchParams.getAll("q");
+      if (!/^\/search\/?$/i.test(searchResultUrl.pathname) ||
+          resultQueries.length !== 1 || resultQueries[0] !== query.trim()) {
+        throw new Error("SEARCH_SUBMIT_NOT_CONFIRMED");
+      }
+      let resultsReady = false;
+      for (let attempt = 0; attempt < catalogAttempts; attempt += 1) {
+        const readiness = await executeRewardsScript({
+          target: { tabId: sourceTab.id },
+          func: isBingSearchResultsReady,
+        });
+        if (readiness?.[0]?.result === true) {
+          resultsReady = true;
+          break;
+        }
+        if (attempt < catalogAttempts - 1) await delay(500);
+      }
+      if (!resultsReady) throw new Error("SEARCH_SUBMIT_NOT_CONFIRMED");
+
+      await delay(settleDelayMs);
+      await navigateExistingTab(sourceTab.id, sourceUrl, Boolean(targetTabId));
+      let observedIncomplete = 0;
+      const hasFallback = queryIndex < queries.length - 1;
+      for (let attempt = 0; attempt < catalogAttempts; attempt += 1) {
+        const matched = await findCard();
+        if (matched?.signals?.completed === true) {
+          return { finalUrl: sourceUrl, reason: "EXPLORE_SEARCH_COMPLETED" };
+        }
+        if (matched) {
+          observedIncomplete += 1;
+          if (hasFallback && observedIncomplete >= 6) break;
+        }
+        if (attempt < catalogAttempts - 1) await delay(500);
+      }
+    }
+
+    throw new Error("EXPLORE_SEARCH_NOT_CONFIRMED");
+  };
+
   return {
     async showProgress({ targetTabId } = {}) {
       if (!targetTabId) return false;
@@ -452,10 +566,33 @@ export function createChromeDriver({
       }
     },
 
-    async executeLink(entry, { targetTabId, searchQuery } = {}) {
+    async executeLink(entry, { targetTabId, searchQuery, exploreQueries } = {}) {
       const searchStreak = getSearchStreakProgress(entry);
       if (searchStreak && (typeof searchQuery !== "string" || !searchQuery.trim())) {
         throw new Error("SEARCH_QUERY_REQUIRED");
+      }
+      const exploreSearch = !searchStreak && isExploreSearchEntry(entry);
+      let normalizedExploreQueries = [];
+      if (exploreSearch) {
+        const rawQueries = exploreQueries === undefined
+          ? extractExploreSearchQueries(entry)
+          : exploreQueries;
+        if (Array.isArray(rawQueries)) {
+          const seen = new Set();
+          for (const item of rawQueries) {
+            if (typeof item !== "string") continue;
+            const trimmed = item.trim();
+            if (!trimmed || trimmed.length > 200 || /[\u0000-\u001f\u007f]/.test(trimmed)) continue;
+            const key = trimmed.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            normalizedExploreQueries.push(trimmed);
+            if (normalizedExploreQueries.length >= 2) break;
+          }
+        }
+        if (normalizedExploreQueries.length === 0) {
+          throw new Error("EXPLORE_SEARCH_QUERY_UNAVAILABLE");
+        }
       }
       const sourceUrl = entry.sourceUrl ?? REWARDS_URL;
       const collector = entry.source === "dashboard"
@@ -478,6 +615,21 @@ export function createChromeDriver({
       try {
         if (!targetTabId) await waitForTabLoaded(sourceTab.id);
         await delay(settleDelayMs);
+        if (exploreSearch) {
+          return await completeExploreSearch(entry, {
+            sourceTab,
+            sourceUrl,
+            collector,
+            collectorArgs,
+            queries: normalizedExploreQueries,
+            targetTabId,
+            consumeOpenedTab: () => {
+              const id = openedTabId;
+              openedTabId = null;
+              return id;
+            },
+          });
+        }
         const catalog = await collectOnce(sourceTab.id, collector, collectorArgs);
         let matches = catalog.entries.filter((candidate) =>
           candidate.section === entry.section &&

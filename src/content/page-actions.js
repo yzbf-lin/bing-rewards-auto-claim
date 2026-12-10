@@ -1,6 +1,8 @@
 export function collectRewardsEntries() {
-  const sectionNames = ["连续打卡任务", "升级活动", "任务", "日常任务"];
+  const requiredSections = ["连续打卡任务", "升级活动", "任务", "日常任务"];
+  const optionalSections = ["在必应上浏览", "在必應上瀏覽", "在 Bing 上瀏覽", "Explore on Bing"];
   const normalize = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
+  const matchesSection = (actual, expected) => normalize(actual).toLowerCase() === expected.toLowerCase();
   const headings = Array.from(document.querySelectorAll("h2"));
   const groups = Array.from(document.querySelectorAll('[role="group"]'));
   const entries = [];
@@ -48,15 +50,17 @@ export function collectRewardsEntries() {
     return parent === group;
   };
 
-  sectionNames.forEach((section, sectionIndex) => {
-    const heading = headings.find((item) => normalize(item.textContent) === section);
-    const group = groups.find((item) => groupName(item) === section);
+  const collectSection = (section, sectionIndex, optional = false) => {
+    const heading = headings.find((item) => matchesSection(item.textContent, section));
+    const group = groups.find((item) => matchesSection(groupName(item), section));
 
     if (!heading || !group) {
-      missingSections.push(section);
+      if (!optional) missingSections.push(section);
       return;
     }
 
+    const sectionLabel = normalize(heading.textContent) || section;
+    const isExploreSection = optionalSections.some((name) => matchesSection(sectionLabel, name));
     const cards = Array.from(group.querySelectorAll("a[href], button")).filter((item) =>
       isTopLevelCard(item, group),
     );
@@ -65,35 +69,43 @@ export function collectRewardsEntries() {
       const id = `reward-entry-${sectionIndex}-${cardIndex}`;
       const text = normalize(element.innerText || element.textContent);
       const imageTitle = normalize(element.querySelector("img[alt]")?.getAttribute("alt"));
+      const imageUrl = normalize(
+        element.querySelector("img[src]")?.getAttribute("src") ||
+          element.querySelector("img")?.getAttribute("src"),
+      ) || null;
       const paragraphTitle = normalize(element.querySelector("p")?.textContent);
       const ariaTitle = normalize(element.getAttribute("aria-label"));
       const title = imageTitle || paragraphTitle || ariaTitle || text.slice(0, 80) || "未命名入口";
-      const restrictionText = /需要.+级别|等级不足|level required/i.test(text);
+      const restrictionText = /需要.+级别|等级不足|level required|明天解[锁鎖]|明日解[鎖锁]|unlocks?\s+tomorrow|将于.+解[锁鎖]|將於.+解[鎖锁]|即将解[锁鎖]|即將解[鎖锁]/i.test(text);
       const url = element.tagName === "A" ? element.href || element.getAttribute("href") : null;
       const paragraphTexts = Array.from(element.querySelectorAll("p"))
         .map((paragraph) => normalize(paragraph.textContent));
-      const dailyTaskReward = section === "日常任务"
+      const description = paragraphTexts.length >= 2 ? paragraphTexts[1] : null;
+      const numericTaskReward = (sectionLabel === "日常任务" || isExploreSection)
         ? paragraphTexts
           .slice()
           .reverse()
           .map((value) => value.match(/^\+?\s*([\d,]{1,9})(?:\s*(?:积分|点|點|points?))?$/i))
           .find(Boolean)
         : null;
-      const rewardPoints = dailyTaskReward
-        ? Number(dailyTaskReward[1].replaceAll(",", ""))
+      const rewardPoints = numericTaskReward
+        ? Number(numericTaskReward[1].replaceAll(",", ""))
         : null;
       const disabled = Boolean(
         element.disabled ||
           element.hasAttribute("disabled") ||
           element.getAttribute("aria-disabled") === "true" ||
+          element.getAttribute("data-disabled") === "true" ||
           restrictionText,
       );
 
       element.setAttribute("data-rewards-auto-id", id);
       entries.push({
         id,
-        section,
+        section: sectionLabel,
         title,
+        description,
+        imageUrl,
         text,
         kind: element.tagName === "A" ? "link" : "button",
         url,
@@ -111,7 +123,12 @@ export function collectRewardsEntries() {
         },
       });
     });
-  });
+  };
+
+  requiredSections.forEach((section, sectionIndex) => collectSection(section, sectionIndex, false));
+  optionalSections.forEach((section, offset) =>
+    collectSection(section, requiredSections.length + offset, true),
+  );
 
   return { entries, missingSections };
 }
@@ -383,4 +400,55 @@ export function activateRewardsLink(entryId) {
   element.setAttribute("target", "_self");
   element.click();
   return { activated: true, url };
+}
+
+export async function activateExploreCard(entryId, { waitAttempts = 30, pollMs = 100 } = {}) {
+  const element = document.querySelector(`[data-rewards-auto-id="${entryId}"]`);
+  if (!element || element.tagName !== "A" || element.hidden ||
+      element.getAttribute("aria-disabled") === "true" ||
+      element.getAttribute("data-disabled") === "true" ||
+      element.hasAttribute("disabled") ||
+      element.closest?.('[hidden], [aria-hidden="true"]') ||
+      (element.getClientRects && element.getClientRects().length === 0)) return null;
+  const rawUrl = element.href || element.getAttribute("href");
+  let url;
+  try {
+    const baseHref = typeof location === "object" && location?.href ? location.href : undefined;
+    const parsed = baseHref ? new URL(rawUrl, baseHref) : new URL(rawUrl);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port ||
+        !(parsed.hostname === "bing.com" || parsed.hostname.endsWith(".bing.com"))) return null;
+    url = parsed.href;
+  } catch {
+    return null;
+  }
+  const normalize = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
+  const hasActivationToast = () => {
+    const bodyText = normalize(document.body?.innerText || document.body?.textContent);
+    return /已激活|已[启啟]用|activated/i.test(bodyText);
+  };
+  const hadToastBefore = hasActivationToast();
+  const preventDefaultNavigation = (event) => {
+    if (!event?.target || element === event.target || element.contains?.(event.target)) {
+      event.preventDefault?.();
+    }
+  };
+  const canListen = typeof document.addEventListener === "function" &&
+    typeof document.removeEventListener === "function";
+  if (canListen) document.addEventListener("click", preventDefaultNavigation, false);
+  try {
+    // Keep the card's target untouched so the Rewards document stays alive while
+    // its async reportActivity activation request finishes.
+    element.click();
+    let toastConfirmed = false;
+    for (let attempt = 0; attempt < waitAttempts; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      if (!hadToastBefore && hasActivationToast()) {
+        toastConfirmed = true;
+        break;
+      }
+    }
+    return { activated: true, url, toastConfirmed };
+  } finally {
+    if (canListen) document.removeEventListener("click", preventDefaultNavigation, false);
+  }
 }

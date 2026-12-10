@@ -56,6 +56,7 @@
     /\/earn\/quest\/|punchcard|\d+\s*\/\s*\d+\s*个任务|multi[ -]?step\s+quest/i,
   ];
   const COMPLETED_PATTERN = /已完成|已领取|completed|claimed/i;
+  const LOCKED_PATTERN = /明天解[锁鎖]|明日解[鎖锁]|unlocks?\s+tomorrow|将于.+解[锁鎖]|將於.+解[鎖锁]|即将解[锁鎖]|即將解[鎖锁]/i;
   const CLICK_ONLY_PATTERN = /(?:点击|打开|访问).{0,12}(?:即可)?(?:完成|获得|领取|查看)|click.{0,12}(?:complete|earn|view)/i;
   const PROGRESS_PATTERN = /\d+\s*\/\s*\d+/;
   const SUPPORTED_KINDS = new Set(["link", "button"]);
@@ -81,6 +82,13 @@
     SEARCH_SUBMIT_NOT_CONFIRMED: "未确认搜索结果页加载，已停止本次搜索",
     SEARCH_STREAK_NOT_CONFIRMED: "搜索已尝试，尚未确认今日打卡 1/1",
     SEARCH_STREAK_DATE_CHANGED: "日期已变化，请重新运行以核对今日任务",
+    EXPLORE_SEARCH: "在必应上浏览搜索任务",
+    EXPLORE_SEARCH_COMPLETED: "浏览搜索任务已完成并确认",
+    EXPLORE_SEARCH_UNAVAILABLE: "浏览搜索任务当前不可用，未提交搜索",
+    EXPLORE_SEARCH_QUERY_UNAVAILABLE: "未能从任务卡提取可用关键词",
+    EXPLORE_SEARCH_ACTIVATION_FAILED: "任务卡激活失败，未提交搜索",
+    EXPLORE_SEARCH_NAVIGATION_NOT_CONFIRMED: "未进入必应搜索页，请重新运行",
+    EXPLORE_SEARCH_NOT_CONFIRMED: "已提交搜索，尚未确认任务卡完成",
     DAILY_SEARCH_COMPLETED: "今日 20 次搜索已确认，预计可获 60 分，实际到账以 Rewards 为准",
     DAILY_SEARCH_ALREADY_COMPLETED: "本脚本今日已确认 20 次搜索，不再重复提交",
     DAILY_SEARCH_TERMS_UNAVAILABLE: "页面上没有可用且未使用过的搜索词，已停止每日搜索",
@@ -296,6 +304,139 @@
     } catch {
       throw new Error("SEARCH_QUERY_GENERATION_FAILED");
     }
+  }
+
+  function extractExploreSearchQueries(entry) {
+    if (!entry || typeof entry !== "object") return [];
+    const normalizeSpace = (value) => String(value ?? "").replace(/[\t\r\n]+/gu, " ").replace(/\s+/gu, " ").trim();
+    const sanitize = (value) => {
+      const query = normalizeSpace(value)
+        .replace(/^[，,。！？!?.:：、;；"“”'‘’()（）[\]【】\-—]+/u, "")
+        .replace(/[，,。！？!?.:：、;；"“”'‘’()（）[\]【】\-—]+$/u, "")
+        .slice(0, 80)
+        .replace(/[\uD800-\uDBFF]$/u, "")
+        .trim();
+      if (query.length < 2 || /[\u0000-\u001f\u007f-\u009f]/u.test(query) || !/\p{L}/u.test(query)) return null;
+      if (/(?:[a-z][a-z\d+.-]*:\/\/|\bwww\.)/iu.test(query) ||
+          /^(?:(?:javascript|data|mailto|file|about):|\/\/|[^\s]+\.\p{L}{2,}(?:[/?#][^\s]*)?$)/iu.test(query)) {
+        return null;
+      }
+      if (/^(?:必[应應]|bing|microsoft\s+rewards|rewards|在(?:必[应應]|bing)上?[浏瀏][览覽]|explore\s+on\s+bing)$/iu.test(query)) {
+        return null;
+      }
+      return query;
+    };
+
+    const title = normalizeSpace(entry.title);
+    let description = normalizeSpace(entry.description);
+    if (!description) {
+      let raw = normalizeSpace(entry.text);
+      if (title && raw.startsWith(title)) raw = raw.slice(title.length).trim();
+      raw = raw
+        .replace(/\s*(?:已完成|已[领領]取|completed|claimed|明天解[锁鎖]|明日解[鎖锁]|unlocks?\s+tomorrow)\s*$/iu, "")
+        .replace(/\s*\+?\s*[\d,]{1,9}(?:\s*(?:[积積]分|[点點]|points?))?\s*$/iu, "")
+        .trim();
+      description = raw;
+    }
+
+    const queries = [];
+    const seen = new Set();
+    const add = (value) => {
+      const query = sanitize(value);
+      if (!query) return;
+      const key = query.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      queries.push(query);
+    };
+
+    const combined = `${title} ${description}`;
+    const concretePresets = [
+      { pattern: /某种健康状况|某種健康狀況|健康状况.*症状|健康狀況.*症狀|symptoms?\s+of\s+a\s+health\s+condition/iu, terms: ["感冒症状", "flu symptoms"] },
+      { pattern: /新食[谱譜]|食[谱譜]|new\s+recipes?|\brecipe\b/iu, terms: ["家常菜食谱", "chicken recipe"] },
+      { pattern: /某个[单單][词詞].*(?:含[义義]|意思)|[扩擴]展[词詞][汇彙]|meaning\s+of\s+a\s+word|expand\s+your\s+vocabulary/iu, terms: ["serendipity 意思", "meaning of serendipity"] },
+      { pattern: /喜欢的歌曲.*歌词|喜歡的歌曲.*歌詞|song\s+lyrics/iu, terms: ["稻香 歌词", "song lyrics"] },
+      { pattern: /下一个目的地的天气|下一個目的地的天氣|weather\s+(?:at|in|for)\s+your\s+next\s+destination/iu, terms: ["北京天气", "Tokyo weather"] },
+      { pattern: /电子游[戏戲]|電子遊[戲戏]|video\s*games?/iu, terms: ["电子游戏", "Minecraft"] },
+      { pattern: /[汇匯]率[换換]算|currency\s+converter/iu, terms: ["美元人民币汇率", "USD to CNY"] },
+      { pattern: /翻[译譯]|translate/iu, terms: ["英语翻译", "English to Chinese translate"] },
+      { pattern: /股票行情|stock\s+(?:market|price|quote)/iu, terms: ["微软股票", "MSFT stock"] },
+    ];
+    for (const preset of concretePresets) {
+      if (preset.pattern.test(combined)) {
+        for (const term of preset.terms) add(term);
+        break;
+      }
+    }
+
+    let secondaryCandidates = [];
+    if (description) {
+      const cleaned = description
+        .replace(/^(?:在\s*(?:必[应應]|bing)\s*上?\s*(?:搜索|搜尋)|使用\s*(?:必[应應]|bing)\s*(?:搜索|搜尋)|(?:搜索|搜尋))(?:一下|[关關]于|[關关]於)?\s*[，,：:、]?\s*/iu, "")
+        .replace(/^(?:search(?:\s+on\s+bing)?\s+(?:for|to)\s+|use\s+bing\s+to\s+search\s+(?:for|to)\s+)/iu, "")
+        .trim();
+
+      const firstClause = cleaned.split(/[，,。；;！!？?]/u)[0]?.trim() || cleaned;
+      const stripChineseLead = (value) => value
+        .replace(/^(?:以|来|來|去|[并並])?\s*(?:找到|查找|[寻尋]找|探索|查看|了解|[获獲]取|[发發][现現]|[浏瀏][览覽]|比[较較])?\s*/u, "")
+        .replace(/^(?:最[优優]惠价格|最[优優]惠價格|最佳的?|最好的?|快速且新[鲜鮮]的?|新[鲜鮮]的?|[实實]惠的?|最新的?|[热熱][门門]的?|您的?|你的?|各[种種]|更多)\s*/u, "")
+        .trim();
+      const stripEnglishLead = (value) => value
+        .replace(/^(?:find|discover|explore|check|view|learn(?:\s+about)?|get|compare)\s+/iu, "")
+        .replace(/^(?:the\s+)?(?:best|top|fast\s+and\s+fresh|fresh|cheap|affordable|latest|your|a|an)\s+/iu, "")
+        .replace(/\s+(?:at\s+the\s+best\s+prices?|near\s+you|online|today)$/iu, "")
+        .trim();
+
+      const clauseBase = stripEnglishLead(stripChineseLead(firstClause));
+      const beforeAnd = clauseBase.split(/\s*(?:并|並|以提升|来提升|來提升|了解其|开启|開啟)\s*/u)[0]?.trim() || clauseBase;
+      const concise = beforeAnd
+        .replace(/(?:[选選][项項]|推荐|推薦)$/u, "")
+        .trim();
+      const tighter = concise
+        .replace(/^(?:[预預][订訂]|[购購][买買]|查看|了解|查找|找到)\s*/u, "")
+        .trim();
+
+      add(concise);
+      secondaryCandidates = [tighter, beforeAnd, clauseBase];
+    }
+
+    if (typeof entry.imageUrl === "string") {
+      const omrMatch = entry.imageUrl.match(/[?&]id=OMR\.([A-Za-z][A-Za-z0-9_-]{2,40})\.(?:png|jpe?g|webp)/i);
+      if (omrMatch) {
+        add(omrMatch[1].replace(/[_-]+/g, " "));
+      }
+    }
+
+    for (const candidate of secondaryCandidates) add(candidate);
+    if (queries.length === 0 && title) add(title);
+    return queries.slice(0, 2);
+  }
+
+  function isExploreSearchEntry(entry) {
+    if (!entry || entry.kind !== "link") return false;
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(entry.url);
+      if (parsedUrl.protocol !== "https:" || parsedUrl.username || parsedUrl.password || parsedUrl.port ||
+          !(parsedUrl.hostname === "bing.com" || parsedUrl.hostname.endsWith(".bing.com"))) return false;
+    } catch {
+      return false;
+    }
+
+    const section = String(entry.section ?? "").replace(/\s+/g, " ").trim();
+    const isExploreSection = /^(?:在(?:必[应應]|bing)上[浏瀏][览覽]|explore\s+on\s+bing)$/i.test(section);
+    const isExploreFlyout = /^exb$/i.test(parsedUrl.searchParams.get("rwAutoFlyout") ?? "");
+    if (!isExploreSection && !isExploreFlyout) return false;
+
+    const text = `${String(entry.title ?? "")} ${String(entry.description ?? "")} ${String(entry.text ?? "")}`;
+    if (/明天解[锁鎖]|明日解[鎖锁]|unlocks?\s+tomorrow|将于.+解[锁鎖]|將於.+解[鎖锁]|即将解[锁鎖]|即將解[鎖锁]/i.test(text)) {
+      return false;
+    }
+    if (/答[题題]|[测測][验驗]|trivia|\bquiz\b|拼[图圖]|puzzle|投票|poll|下[载載]|安[装裝]|download|install|邀[请請]|invite|refer|默[认認]搜索引擎|default\s+search/i.test(text)) {
+      return false;
+    }
+
+    return extractExploreSearchQueries(entry).length > 0;
   }
 
   // Keep each helper self-contained: the userscript embeds these functions verbatim.
@@ -590,6 +731,8 @@
     const trustedDestination = navigationOnly && isTrustedDestination(url);
     const imagePuzzle = trustedDestination && /^\/spotlight\/imagepuzzle\/?$/i.test(new URL(url).pathname);
     const searchStreakProgress = getSearchStreakProgress(entry);
+    const exploreSearch = isExploreSearchEntry(entry);
+    const locked = LOCKED_PATTERN.test(visibleContent);
     const completed = (searchStreakProgress?.current >= 1) || (signals.completed ?? inferCompleted(searchable));
     const hasProgress = signals.hasProgress ?? PROGRESS_PATTERN.test(searchable);
     const clickOnlyCue = signals.clickOnlyCue ?? (
@@ -627,6 +770,8 @@
       hasRewardSignal,
       imagePuzzle,
       searchStreakProgress,
+      exploreSearch,
+      locked,
       puzzleTask,
       interactiveQuiz,
       complex,
@@ -644,7 +789,7 @@
   function classifyEntry(entry) {
     const features = analyzeEntryFeatures(entry);
     const { rewardPoints } = features;
-    if (entry.disabled) return { decision: "SKIPPED", reason: "DISABLED", rewardPoints };
+    if (entry.disabled || features.locked) return { decision: "SKIPPED", reason: "DISABLED", rewardPoints };
     if (features.completed) return { decision: "SKIPPED", reason: "COMPLETED", rewardPoints };
     if (!features.supported) {
       return { decision: "SKIPPED", reason: "UNSUPPORTED_ENTRY_TYPE", rewardPoints };
@@ -654,6 +799,9 @@
     }
     if (features.searchStreakProgress?.current === 0) {
       return { decision: "ELIGIBLE", reason: "SEARCH_STREAK", rewardPoints };
+    }
+    if (features.exploreSearch && features.hasRewardSignal) {
+      return { decision: "ELIGIBLE", reason: "EXPLORE_SEARCH", rewardPoints };
     }
     if (features.interactiveQuiz && !features.dailyActivityLink) {
       return { decision: "SKIPPED", reason: "INTERACTIVE_QUIZ", rewardPoints };
@@ -700,54 +848,66 @@
   }
 
   function collectRewardsEntries() {
-    const sectionNames = ["连续打卡任务", "升级活动", "任务", "日常任务"];
+    const requiredSections = ["连续打卡任务", "升级活动", "任务", "日常任务"];
+    const optionalSections = ["在必应上浏览", "在必應上瀏覽", "在 Bing 上瀏覽", "Explore on Bing"];
+    const matchesSection = (actual, expected) => normalize(actual).toLowerCase() === expected.toLowerCase();
     const headings = Array.from(document.querySelectorAll("h2"));
     const groups = Array.from(document.querySelectorAll('[role="group"]'));
     const entries = [];
     const missingSections = [];
 
-    sectionNames.forEach((section, sectionIndex) => {
-      const heading = headings.find((item) => normalize(item.textContent) === section);
-      const group = groups.find((item) => groupName(item) === section);
+    const collectSection = (section, sectionIndex, optional = false) => {
+      const heading = headings.find((item) => matchesSection(item.textContent, section));
+      const group = groups.find((item) => matchesSection(groupName(item), section));
       if (!heading || !group) {
-        missingSections.push(section);
+        if (!optional) missingSections.push(section);
         return;
       }
 
+      const sectionLabel = normalize(heading.textContent) || section;
+      const isExploreSection = optionalSections.some((name) => matchesSection(sectionLabel, name));
       const cards = Array.from(group.querySelectorAll("a[href], button"))
         .filter((item) => isTopLevelCard(item, group));
       cards.forEach((element, cardIndex) => {
         const id = `reward-entry-${sectionIndex}-${cardIndex}`;
         const text = normalize(element.innerText || element.textContent);
         const imageTitle = normalize(element.querySelector("img[alt]")?.getAttribute("alt"));
+        const imageUrl = normalize(
+          element.querySelector("img[src]")?.getAttribute("src") ||
+            element.querySelector("img")?.getAttribute("src"),
+        ) || null;
         const paragraphTitle = normalize(element.querySelector("p")?.textContent);
         const ariaTitle = normalize(element.getAttribute("aria-label"));
         const paragraphTexts = Array.from(element.querySelectorAll("p"))
           .map((paragraph) => normalize(paragraph.textContent));
-        const dailyTaskReward = section === "日常任务"
+        const description = paragraphTexts.length >= 2 ? paragraphTexts[1] : null;
+        const numericTaskReward = (sectionLabel === "日常任务" || isExploreSection)
           ? paragraphTexts
             .slice()
             .reverse()
             .map((value) => value.match(/^\+?\s*([\d,]{1,9})(?:\s*(?:积分|点|點|points?))?$/i))
             .find(Boolean)
           : null;
-        const rewardPoints = dailyTaskReward
-          ? Number(dailyTaskReward[1].replaceAll(",", ""))
+        const rewardPoints = numericTaskReward
+          ? Number(numericTaskReward[1].replaceAll(",", ""))
           : null;
-        const restrictionText = /需要.+级别|等级不足|level required/i.test(text);
+        const restrictionText = /需要.+级别|等级不足|level required|明天解[锁鎖]|明日解[鎖锁]|unlocks?\s+tomorrow|将于.+解[锁鎖]|將於.+解[鎖锁]|即将解[锁鎖]|即將解[鎖锁]/i.test(text);
         const url = element.tagName === "A" ? element.href || element.getAttribute("href") : null;
         element.setAttribute("data-rewards-auto-id", id);
         entries.push({
           id,
-          section,
+          section: sectionLabel,
           title: imageTitle || paragraphTitle || ariaTitle || text.slice(0, 80) || "未命名入口",
+          description,
+          imageUrl,
           text,
           kind: element.tagName === "A" ? "link" : "button",
           url,
           rewardPoints,
           disabled: Boolean(
             element.disabled || element.hasAttribute("disabled") ||
-            element.getAttribute("aria-disabled") === "true" || restrictionText
+            element.getAttribute("aria-disabled") === "true" ||
+            element.getAttribute("data-disabled") === "true" || restrictionText
           ),
           signals: {
             opensNewTab: element.getAttribute("target") === "_blank",
@@ -759,7 +919,12 @@
           },
         });
       });
-    });
+    };
+
+    requiredSections.forEach((section, sectionIndex) => collectSection(section, sectionIndex, false));
+    optionalSections.forEach((section, offset) =>
+      collectSection(section, requiredSections.length + offset, true),
+    );
     return { entries, missingSections };
   }
 
@@ -1011,6 +1176,57 @@
     element.setAttribute("target", "_self");
     element.click();
     return { activated: true, url };
+  }
+
+  async function activateExploreCard(entryId, { waitAttempts = 30, pollMs = 100 } = {}) {
+    const element = document.querySelector(`[data-rewards-auto-id="${entryId}"]`);
+    if (!element || element.tagName !== "A" || element.hidden ||
+        element.getAttribute("aria-disabled") === "true" ||
+        element.getAttribute("data-disabled") === "true" ||
+        element.hasAttribute("disabled") ||
+        element.closest?.('[hidden], [aria-hidden="true"]') ||
+        (element.getClientRects && element.getClientRects().length === 0)) return null;
+    const rawUrl = element.href || element.getAttribute("href");
+    let url;
+    try {
+      const baseHref = typeof location === "object" && location?.href ? location.href : undefined;
+      const parsed = baseHref ? new URL(rawUrl, baseHref) : new URL(rawUrl);
+      if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port ||
+          !(parsed.hostname === "bing.com" || parsed.hostname.endsWith(".bing.com"))) return null;
+      url = parsed.href;
+    } catch {
+      return null;
+    }
+    const normalize = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
+    const hasActivationToast = () => {
+      const bodyText = normalize(document.body?.innerText || document.body?.textContent);
+      return /已激活|已[启啟]用|activated/i.test(bodyText);
+    };
+    const hadToastBefore = hasActivationToast();
+    const preventDefaultNavigation = (event) => {
+      if (!event?.target || element === event.target || element.contains?.(event.target)) {
+        event.preventDefault?.();
+      }
+    };
+    const canListen = typeof document.addEventListener === "function" &&
+      typeof document.removeEventListener === "function";
+    if (canListen) document.addEventListener("click", preventDefaultNavigation, false);
+    try {
+      // Keep the card's target untouched so the Rewards document stays alive while
+      // its async reportActivity activation request finishes.
+      element.click();
+      let toastConfirmed = false;
+      for (let attempt = 0; attempt < waitAttempts; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
+        if (!hadToastBefore && hasActivationToast()) {
+          toastConfirmed = true;
+          break;
+        }
+      }
+      return { activated: true, url, toastConfirmed };
+    } finally {
+      if (canListen) document.removeEventListener("click", preventDefaultNavigation, false);
+    }
   }
 
   async function solveImagePuzzle({ waitAttempts = 60, pollMs = 100, moveDelayMs = 120 } = {}) {
@@ -1559,6 +1775,181 @@
     await finishPendingAction(state, "FAILED", "SEARCH_STREAK_NOT_CONFIRMED");
   }
 
+  function suppressWindowOpen() {
+    try {
+      const pageWindow = typeof unsafeWindow === "undefined" ? window : unsafeWindow;
+      const originalOpen = pageWindow.open;
+      pageWindow.open = () => pageWindow;
+      return () => {
+        pageWindow.open = originalOpen;
+      };
+    } catch {
+      return () => {};
+    }
+  }
+
+  async function activatePendingExploreSearch(state) {
+    if (!refreshOwnedState(state) || state.phase !== "explore-search-activate") return;
+    if (searchStreakDateChanged(state)) {
+      await finishPendingAction(state, "FAILED", "SEARCH_STREAK_DATE_CHANGED");
+      return;
+    }
+    const { entry } = state.pending;
+    if (navigateCurrentTab(entry.sourceUrl || REWARDS_URL)) return;
+    setCurrentStep(state, entry.title || "未命名入口", entry.section || "在必应上浏览");
+    await delay(SETTLE_DELAY_MS);
+    const catalog = collectRewardsEntries();
+    const matches = catalog.entries.filter((candidate) =>
+      candidate.section === entry.section &&
+      candidate.title === entry.title &&
+      candidate.kind === "link",
+    );
+    if (matches.length !== 1) {
+      await finishPendingAction(state, "FAILED", "LINK_NOT_UNIQUE");
+      return;
+    }
+    if (matches[0].disabled) {
+      await finishPendingAction(state, "FAILED", "EXPLORE_SEARCH_UNAVAILABLE");
+      return;
+    }
+    if (matches[0].signals?.completed === true) {
+      await finishPendingAction(state, "COMPLETED", "EXPLORE_SEARCH_COMPLETED");
+      return;
+    }
+
+    appendLog(state, "EXPLORE_CARD_ACTIVATING", {
+      title: entry.title,
+      section: entry.section,
+      attempt: (state.pending.exploreQueryIndex ?? 0) + 1,
+    });
+    const restoreWindowOpen = suppressWindowOpen();
+    let activation;
+    try {
+      activation = await activateExploreCard(matches[0].id);
+    } finally {
+      restoreWindowOpen();
+    }
+    if (!activation?.activated) {
+      await finishPendingAction(state, "FAILED", "EXPLORE_SEARCH_ACTIVATION_FAILED");
+      return;
+    }
+    const destination = activation.url || matches[0].url || entry.url;
+    if (!isTrustedDestination(destination) || new URL(destination).hostname === "rewards.bing.com") {
+      await finishPendingAction(state, "FAILED", "EXPLORE_SEARCH_NAVIGATION_NOT_CONFIRMED");
+      return;
+    }
+    state.pending.exploreLandingUrl = destination;
+    state.pending.exploreNavigationDocumentId = DOCUMENT_ID;
+    state.pending.searchSubmitted = false;
+    state.phase = "explore-search-submit";
+    setState(state);
+    location.assign(destination);
+  }
+
+  async function submitPendingExploreSearch(state) {
+    if (!refreshOwnedState(state) || !state.pending ||
+        !["explore-search-submit", "explore-search-wait"].includes(state.phase)) return;
+    if (searchStreakDateChanged(state)) {
+      await finishPendingAction(state, "FAILED", "SEARCH_STREAK_DATE_CHANGED");
+      return;
+    }
+    if (!state.pending.searchSubmitted) {
+      if (state.pending.exploreNavigationDocumentId === DOCUMENT_ID ||
+          !isTrustedDestination(location.href) ||
+          new URL(location.href).hostname === "rewards.bing.com") {
+        await finishPendingAction(state, "FAILED", "EXPLORE_SEARCH_NAVIGATION_NOT_CONFIRMED");
+        return;
+      }
+      setCurrentStep(state, `正在搜索：${state.pending.entry.title || "浏览任务"}`, state.pending.entry.section);
+      // Save before the native form can unload this document. A restored run only verifies.
+      state.pending.searchSubmitted = true;
+      state.pending.searchDocumentId = DOCUMENT_ID;
+      state.phase = "explore-search-wait";
+      setState(state);
+      try {
+        await submitBingSearch(state.pending.searchQuery, { forceFullNavigation: true });
+      } catch (error) {
+        await finishPendingAction(state, "FAILED", error.message || "SEARCH_SUBMIT_FAILED");
+        return;
+      }
+    }
+    await waitForPendingExploreSearch(state);
+  }
+
+  async function waitForPendingExploreSearch(state) {
+    if (!refreshOwnedState(state) || state.phase !== "explore-search-wait") return;
+    if (searchStreakDateChanged(state)) {
+      await finishPendingAction(state, "FAILED", "SEARCH_STREAK_DATE_CHANGED");
+      return;
+    }
+    const target = state.pending.entry.sourceUrl || REWARDS_URL;
+    if (!isCurrentUrl(target)) {
+      let loaded = false;
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const url = new URL(location.href);
+        if (state.pending.searchDocumentId !== DOCUMENT_ID &&
+            isTrustedDestination(url.href) && url.hostname !== "rewards.bing.com" &&
+            /^\/search\/?$/i.test(url.pathname) &&
+            url.searchParams.getAll("q").length === 1 &&
+            url.searchParams.get("q") === state.pending.searchQuery.trim() &&
+            document.readyState === "complete" && document.querySelector("#b_results")) {
+          loaded = true;
+          break;
+        }
+        await delay(500);
+      }
+      if (!loaded) {
+        await finishPendingAction(state, "FAILED", "SEARCH_SUBMIT_NOT_CONFIRMED");
+        return;
+      }
+      await delay(SETTLE_DELAY_MS);
+    }
+    state.phase = "explore-search-verify";
+    setCurrentStep(state, "正在核对浏览搜索任务状态", state.pending.entry.section);
+    await verifyPendingExploreSearch(state);
+  }
+
+  async function verifyPendingExploreSearch(state) {
+    if (!refreshOwnedState(state) || state.phase !== "explore-search-verify") return;
+    if (searchStreakDateChanged(state)) {
+      await finishPendingAction(state, "FAILED", "SEARCH_STREAK_DATE_CHANGED");
+      return;
+    }
+    const { entry } = state.pending;
+    if (navigateCurrentTab(entry.sourceUrl || REWARDS_URL)) return;
+    const queries = Array.isArray(state.pending.exploreQueries) ? state.pending.exploreQueries : [];
+    const queryIndex = state.pending.exploreQueryIndex ?? 0;
+    const hasFallback = queryIndex + 1 < queries.length;
+    let observedIncomplete = 0;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const matches = collectRewardsEntries().entries.filter((candidate) =>
+        candidate.section === entry.section &&
+        candidate.title === entry.title &&
+        candidate.kind === "link",
+      );
+      if (matches.length === 1 && matches[0].signals?.completed === true) {
+        appendLog(state, "EXPLORE_SEARCH_COMPLETED", { title: entry.title });
+        await finishPendingAction(state, "COMPLETED", "EXPLORE_SEARCH_COMPLETED");
+        return;
+      }
+      if (matches.length === 1) {
+        observedIncomplete += 1;
+        if (hasFallback && observedIncomplete >= 6) break;
+      }
+      if (attempt < 29) await delay(500);
+    }
+    if (hasFallback) {
+      state.pending.exploreQueryIndex = queryIndex + 1;
+      state.pending.searchQuery = queries[queryIndex + 1];
+      state.pending.searchSubmitted = false;
+      state.phase = "explore-search-activate";
+      setState(state);
+      await activatePendingExploreSearch(state);
+      return;
+    }
+    await finishPendingAction(state, "FAILED", "EXPLORE_SEARCH_NOT_CONFIRMED");
+  }
+
   async function verifyPendingClaim(state) {
     if (navigateCurrentTab(DASHBOARD_URL)) return;
     const before = state.pending.claimBefore;
@@ -1968,6 +2359,7 @@
       }
 
       state.pending = { entry, recognition, startedAt: Date.now() };
+      const exploreSearch = recognition.reason === "EXPLORE_SEARCH";
       if (searchStreak) {
         state.searchStreakAttempted = true;
         try {
@@ -1976,12 +2368,27 @@
           await finishPendingAction(state, "FAILED", "SEARCH_QUERY_GENERATION_FAILED");
           return;
         }
+      } else if (exploreSearch) {
+        const queries = extractExploreSearchQueries(entry);
+        if (queries.length === 0) {
+          await finishPendingAction(state, "FAILED", "EXPLORE_SEARCH_QUERY_UNAVAILABLE");
+          return;
+        }
+        state.pending.exploreQueries = queries;
+        state.pending.exploreQueryIndex = 0;
+        state.pending.searchQuery = queries[0];
       }
       appendLog(state, "ENTRY_ACTIVATING", {
         title: entry.title,
         section: entry.section,
         kind: entry.kind,
       });
+      if (exploreSearch) {
+        state.phase = "explore-search-activate";
+        setState(state);
+        await activatePendingExploreSearch(state);
+        return;
+      }
       if (entry.kind === "link") {
         state.phase = "execute-link";
         setState(state);
@@ -2120,6 +2527,22 @@
     }
     if (state.phase === "search-streak-verify") {
       await verifyPendingSearch(state);
+      return;
+    }
+    if (state.phase === "explore-search-activate") {
+      await activatePendingExploreSearch(state);
+      return;
+    }
+    if (state.phase === "explore-search-submit") {
+      await submitPendingExploreSearch(state);
+      return;
+    }
+    if (state.phase === "explore-search-wait") {
+      await waitForPendingExploreSearch(state);
+      return;
+    }
+    if (state.phase === "explore-search-verify") {
+      await verifyPendingExploreSearch(state);
       return;
     }
     if (state.phase === "puzzle-completed") {
@@ -2699,8 +3122,12 @@
     selectDailySearchQuery,
     collectDailySearchTerms,
     getSearchStreakProgress,
+    extractExploreSearchQueries,
+    isExploreSearchEntry,
     submitBingSearch,
     activateSearchStreakLink,
+    activateExploreCard,
+    collectRewardsEntries,
     createRewardsFloatingWidget,
     inferCompleted,
     analyzeEntryFeatures,
