@@ -33,6 +33,23 @@
       </section>
 
       <button id="run-button" class="primary-button" type="button">立即领取</button>
+
+      <section class="custom-search-card" aria-label="主动搜索">
+        <div class="custom-search-header">
+          <div>
+            <p class="section-label">主动搜索</p>
+            <p class="custom-search-hint">按日常搜索逻辑执行指定次数（页面随机选词，间隔 8–15 秒）</p>
+          </div>
+        </div>
+        <div class="custom-search-controls">
+          <label class="custom-search-field" for="custom-search-count">
+            <span>次数</span>
+            <input id="custom-search-count" type="number" min="1" max="100" step="1" value="20" inputmode="numeric" aria-label="主动搜索次数">
+          </label>
+          <button id="custom-search-button" class="secondary-button" type="button">开始搜索</button>
+        </div>
+      </section>
+
       <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
 
       <section id="live-progress" class="live-progress" aria-label="当前执行进度" hidden>

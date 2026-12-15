@@ -1,7 +1,8 @@
 import { createChromeDriver } from "./chrome-driver.js";
 import { createClaimRunner } from "./runner.js";
-import { beginManualRun } from "./manual-run.js";
+import { beginCustomSearchRun, beginManualRun } from "./manual-run.js";
 import { nextBeijingRunAt, shouldCatchUp } from "./scheduler.js";
+import { handleBingTabUpdated, injectOverlayIntoExistingBingTabs } from "./startup-sync.js";
 import { fetchLatestRelease } from "./update-checker.js";
 
 const ALARM_NAME = "bing-rewards-simple-auto-claim";
@@ -84,12 +85,23 @@ async function runAutomatic(trigger) {
   return result;
 }
 
-async function initializeSchedule() {
-  await ensureNextAlarm();
+async function checkCatchUp(trigger) {
+  if (runner.isRunning()) return null;
   const { lastAutomaticDate } = await storage.get("lastAutomaticDate");
   if (shouldCatchUp({ lastAutomaticDate })) {
-    await runAutomatic("startup_catch_up");
+    return runAutomatic(trigger);
   }
+  return null;
+}
+
+async function initializeSchedule() {
+  await ensureNextAlarm();
+  await injectOverlayIntoExistingBingTabs({
+    chromeApi: chrome,
+    showProgress: (context) => driver.showProgress(context),
+    logger: console,
+  });
+  await checkCatchUp("startup_catch_up");
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -112,12 +124,35 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  handleBingTabUpdated({
+    tabId,
+    changeInfo,
+    tab,
+    showProgress: (context) => driver.showProgress(context),
+    checkCatchUp,
+    logger: console,
+  }).catch((error) => console.warn("[Rewards Auto Claim] TAB_UPDATE_SYNC_FAILED", error));
+});
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "CHECK_FOR_UPDATE") {
     checkForUpdate()
       .then((updateStatus) => sendResponse({ ok: true, updateStatus }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
+  }
+
+  if (message?.type === "RUN_CUSTOM_SEARCH") {
+    const { response } = beginCustomSearchRun({
+      runner,
+      count: message.count,
+      targetTabId: message.targetTabId,
+      consumePendingAutomaticRun,
+      logger: console,
+    });
+    sendResponse(response);
+    return false;
   }
 
   if (message?.type !== "RUN_CLAIM_NOW") return false;

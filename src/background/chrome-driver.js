@@ -13,6 +13,7 @@ import { extractExploreSearchQueries, isExploreSearchEntry } from "../shared/exp
 import { analyzeEntryFeatures } from "../shared/task-policy.js";
 import { beijingDateKey } from "./scheduler.js";
 import {
+  normalizeCustomSearchCount,
   normalizeDailySearchProgress,
   createDailySearchDelay,
   selectDailySearchQuery,
@@ -364,8 +365,21 @@ export function createChromeDriver({
       return ensureProgressOverlay(targetTabId);
     },
 
-    async runDailySearches({ targetTabId, dateKey, progress, onProgress } = {}) {
-      let state = normalizeDailySearchProgress(progress, dateKey);
+    async runDailySearches({
+      targetTabId,
+      dateKey,
+      progress,
+      onProgress,
+      targetCount = 20,
+      mode = "daily",
+    } = {}) {
+      const customMode = mode === "custom";
+      const limit = customMode ? normalizeCustomSearchCount(targetCount) : 20;
+      if (!limit) throw new Error("CUSTOM_SEARCH_COUNT_INVALID");
+      const baseProgress = normalizeDailySearchProgress(progress, dateKey);
+      let state = customMode
+        ? { dateKey, completed: 0, queries: [...baseProgress.queries] }
+        : baseProgress;
       let searchTab = null;
       let candidates = [];
       const assertCurrentDate = () => {
@@ -385,8 +399,8 @@ export function createChromeDriver({
 
       try {
         assertCurrentDate();
-        if (state.completed >= 20) {
-          return { reason: "DAILY_SEARCH_ALREADY_COMPLETED", completedSearches: 20 };
+        if (!customMode && state.completed >= limit) {
+          return { reason: "DAILY_SEARCH_ALREADY_COMPLETED", completedSearches: limit };
         }
         if (targetTabId) {
           searchTab = await chromeApi.tabs.get(targetTabId);
@@ -399,7 +413,7 @@ export function createChromeDriver({
         }
         await collectTerms(searchTab.id, candidates.length === 0);
 
-        while (state.completed < 20) {
+        while (state.completed < limit) {
           // Also pause before resuming a partially completed same-day batch.
           if (state.completed > 0) await delay(createDailySearchDelay());
           assertCurrentDate();
@@ -450,13 +464,17 @@ export function createChromeDriver({
           // Persist confirmed submissions before any further navigation or collection.
           if (typeof onProgress === "function") await onProgress(structuredClone(state));
           if (targetTabId) await ensureProgressOverlay(targetTabId);
-          if (state.completed < 20) await collectTerms(searchTab.id);
+          if (state.completed < limit) await collectTerms(searchTab.id);
         }
         // Let the last result page finish its native requests before cleanup or restore.
         await delay(settleDelayMs);
         return {
-          reason: "DAILY_SEARCH_COMPLETED", completedSearches: 20,
-          expectedPoints: 60, pointsVerified: false, rewardPoints: null,
+          reason: customMode ? "CUSTOM_SEARCH_COMPLETED" : "DAILY_SEARCH_COMPLETED",
+          completedSearches: limit,
+          ...(customMode ? { targetSearches: limit } : {}),
+          expectedPoints: limit * 3,
+          pointsVerified: false,
+          rewardPoints: null,
         };
       } catch (error) {
         const failure = error instanceof Error ? error : new Error(String(error));

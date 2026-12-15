@@ -30,6 +30,7 @@
   const MEMORY_KEY = "bingRewardsAutoClaimMemory";
   const AUTO_DATE_KEY = "bingRewardsAutoClaimLastAutomaticDate";
   const DAILY_SEARCH_PROGRESS_KEY = "bingRewardsAutoClaimDailySearchProgress";
+  const CUSTOM_SEARCH_COUNT_KEY = "bingRewardsAutoClaimCustomSearchCount";
   const PANEL_ID = "bing-rewards-userscript-panel";
   const RUNNER_KEY = "__bingRewardsUserscriptRunner";
   const REWARDS_URL = "https://rewards.bing.com/earn";
@@ -93,6 +94,9 @@
     DAILY_SEARCH_ALREADY_COMPLETED: "本脚本今日已确认 20 次搜索，不再重复提交",
     DAILY_SEARCH_TERMS_UNAVAILABLE: "页面上没有可用且未使用过的搜索词，已停止每日搜索",
     DAILY_SEARCH_DATE_CHANGED: "日期已变化，每日搜索已停止；请重新运行",
+    CUSTOM_SEARCH_COMPLETED: "本次主动搜索已全部提交并确认结果页，实际到账以 Rewards 为准",
+    CUSTOM_SEARCH_COUNT_INVALID: "请输入 1–100 之间的整数搜索次数",
+    CUSTOM_SEARCH_NOT_CONFIRMED: "尚未确认完成本次设定的主动搜索次数，请重试",
     ACTION_TRIGGERED: "已触发领取动作",
     IMAGE_PUZZLE: "可自动完成的滑块拼图",
     PUZZLE_COMPLETED: "拼图已完成并确认",
@@ -154,6 +158,14 @@
           reject(new Error("TAB_IDENTITY_UNAVAILABLE"));
           return;
         }
+        let settled = false;
+        let timerId = null;
+        const finish = (callback, value) => {
+          if (settled) return;
+          settled = true;
+          if (timerId !== null && typeof clearTimeout === "function") clearTimeout(timerId);
+          callback(value);
+        };
         try {
           GM_getTab((tab) => {
             try {
@@ -163,16 +175,28 @@
                 GM_saveTab(tab);
               }
               ownerTabId = tab[TAB_ID_KEY];
-              resolve(ownerTabId);
+              tabIdentityError = null;
+              finish(resolve, ownerTabId);
             } catch {
-              reject(new Error("TAB_IDENTITY_UNAVAILABLE"));
+              finish(reject, new Error("TAB_IDENTITY_UNAVAILABLE"));
             }
           });
+          if (!settled && typeof setTimeout === "function") {
+            timerId = setTimeout(() => {
+              finish(reject, new Error("TAB_IDENTITY_TIMEOUT"));
+            }, 4000);
+          }
         } catch {
-          reject(new Error("TAB_IDENTITY_UNAVAILABLE"));
+          finish(reject, new Error("TAB_IDENTITY_UNAVAILABLE"));
         }
       }).catch((error) => {
-        tabIdentityError = "当前脚本管理器不支持标签页身份，无法安全运行；请使用最新版 Tampermonkey";
+        // Clear cached promise on transient cold-start failures so later retries can succeed.
+        if (typeof GM_getTab === "function" && typeof GM_saveTab === "function") {
+          tabIdentityPromise = null;
+        }
+        tabIdentityError = error?.message === "TAB_IDENTITY_TIMEOUT"
+          ? "标签页身份初始化超时，请稍候或点击重试"
+          : "当前脚本管理器不支持标签页身份，无法安全运行；请使用最新版 Tampermonkey";
         throw error;
       });
     }
@@ -440,6 +464,11 @@
   }
 
   // Keep each helper self-contained: the userscript embeds these functions verbatim.
+  function normalizeCustomSearchCount(value) {
+    const parsed = typeof value === "number" ? value : Number(String(value ?? "").trim());
+    return Number.isInteger(parsed) && parsed >= 1 && parsed <= 100 ? parsed : null;
+  }
+
   function normalizeDailySearchProgress(saved, dateKey) {
     const result = { dateKey, completed: 0, queries: [] };
     if (!saved || saved.dateKey !== dateKey) return result;
@@ -2125,37 +2154,58 @@
     };
   }
 
+  function getDailySearchMeta(state) {
+    const customMode = state?.dailySearch?.mode === "custom";
+    const target = customMode
+      ? (normalizeCustomSearchCount(state?.dailySearch?.targetSearches) ?? 20)
+      : 20;
+    return {
+      customMode,
+      target,
+      section: customMode ? "主动搜索" : "每日搜索",
+      scope: customMode ? "custom-search" : "daily-search",
+      completedReason: customMode ? "CUSTOM_SEARCH_COMPLETED" : "DAILY_SEARCH_COMPLETED",
+    };
+  }
+
   function updateDailySearchStep(state, title) {
+    const { target, section } = getDailySearchMeta(state);
     const completed = state.dailySearch?.completedSearches ?? 0;
     state.currentStep = {
-      title: `${title}（${completed}/20）`,
-      section: "每日搜索",
+      title: `${title}（${completed}/${target}）`,
+      section,
       status: "running",
       index: completed,
-      total: 20,
+      total: target,
     };
     setState(state);
   }
 
   function finishDailySearch(state, outcome, reason) {
     if (!refreshOwnedState(state)) return;
+    const { target, section, scope } = getDailySearchMeta(state);
     const completedSearches = state.dailySearch?.completedSearches ?? 0;
-    if (!state.results.some((result) => result.scope === "daily-search")) {
+    if (!state.results.some((result) => result.scope === scope)) {
       state.results.push({
-        scope: "daily-search",
-        section: "每日搜索",
-        title: `每日搜索 ${completedSearches}/20`,
+        scope,
+        section,
+        title: `${section} ${completedSearches}/${target}`,
         outcome,
         reason,
         completedSearches,
-        totalSearches: 20,
+        totalSearches: target,
         expectedPoints: completedSearches * 3,
         pointsVerified: false,
         rewardPoints: null,
         durationMs: Math.max(0, Date.now() - (state.dailySearch?.startedAt ?? Date.now())),
       });
       state.summary = summarizeResults(state.results);
-      appendLog(state, reason, { completedSearches, totalSearches: 20, expectedPoints: completedSearches * 3, pointsVerified: false });
+      appendLog(state, reason, {
+        completedSearches,
+        totalSearches: target,
+        expectedPoints: completedSearches * 3,
+        pointsVerified: false,
+      });
     }
     state.phase = "returning";
     setCurrentStep(state, "正在返回积分页面", "运行状态");
@@ -2172,8 +2222,9 @@
     // Keep the final results document alive while Bing finishes its page requests.
     await delay(SETTLE_DELAY_MS);
     if (!refreshOwnedState(state) || state.phase !== "daily-search-completed") return;
+    const { completedReason } = getDailySearchMeta(state);
     finishDailySearch(state, dailySearchDateChanged(state) ? "FAILED" : "COMPLETED",
-      dailySearchDateChanged(state) ? "DAILY_SEARCH_DATE_CHANGED" : "DAILY_SEARCH_COMPLETED");
+      dailySearchDateChanged(state) ? "DAILY_SEARCH_DATE_CHANGED" : completedReason);
   }
 
   async function openDailySearch(state) {
@@ -2182,6 +2233,8 @@
       const dateKey = beijingDateKey(new Date(state.startedAt));
       const progress = readDailySearchProgress(dateKey);
       state.dailySearch = {
+        mode: "daily",
+        targetSearches: 20,
         dateKey,
         startedAt: Date.now(),
         completedSearches: progress.completed,
@@ -2194,10 +2247,16 @@
       finishDailySearch(state, "FAILED", "DAILY_SEARCH_DATE_CHANGED");
       return;
     }
+    const { customMode, target, completedReason } = getDailySearchMeta(state);
     const progress = readDailySearchProgress(state.dailySearch.dateKey);
-    state.dailySearch.completedSearches = progress.completed;
-    if (progress.completed >= 20) {
-      finishDailySearch(state, "SKIPPED", "DAILY_SEARCH_ALREADY_COMPLETED");
+    if (!customMode) {
+      state.dailySearch.completedSearches = progress.completed;
+      if (progress.completed >= target) {
+        finishDailySearch(state, "SKIPPED", "DAILY_SEARCH_ALREADY_COMPLETED");
+        return;
+      }
+    } else if ((state.dailySearch.completedSearches ?? 0) >= target) {
+      finishDailySearch(state, "COMPLETED", completedReason);
       return;
     }
     updateDailySearchStep(state, "正在准备页面搜索词");
@@ -2218,13 +2277,15 @@
       finishDailySearch(state, "FAILED", "DAILY_SEARCH_DATE_CHANGED");
       return;
     }
+    const { customMode, target, completedReason } = getDailySearchMeta(state);
     let progress = readDailySearchProgress(state.dailySearch.dateKey);
-    state.dailySearch.completedSearches = progress.completed;
-    if (progress.completed >= 20) {
-      finishDailySearch(state, "COMPLETED", "DAILY_SEARCH_COMPLETED");
+    if (!customMode) state.dailySearch.completedSearches = progress.completed;
+    const currentCompleted = state.dailySearch.completedSearches ?? 0;
+    if (currentCompleted >= target) {
+      finishDailySearch(state, "COMPLETED", completedReason);
       return;
     }
-    const deadline = Math.max(state.dailySearch.nextSearchAt || 0, progress.nextSearchAt);
+    const deadline = Math.max(state.dailySearch.nextSearchAt || 0, customMode ? 0 : progress.nextSearchAt);
     while (Date.now() < deadline) {
       updateDailySearchStep(state, "正在随机停顿");
       await delay(deadline - Date.now());
@@ -2252,8 +2313,8 @@
       if (!query) {
         // A results page can run out of new headings; try the homepage once.
         const page = new URL(location.href);
-        if (page.pathname !== "/" && state.dailySearch.refillCompletedAt !== progress.completed) {
-          state.dailySearch.refillCompletedAt = progress.completed;
+        if (page.pathname !== "/" && state.dailySearch.refillCompletedAt !== currentCompleted) {
+          state.dailySearch.refillCompletedAt = currentCompleted;
           state.phase = "daily-search-open";
           updateDailySearchStep(state, "正在从 Bing 首页补充搜索词");
           if (navigateCurrentTab("https://www.bing.com/")) return;
@@ -2308,23 +2369,43 @@
       finishDailySearch(state, "FAILED", "SEARCH_SUBMIT_NOT_CONFIRMED");
       return;
     }
+    const { customMode, target } = getDailySearchMeta(state);
     const progress = readDailySearchProgress(state.dailySearch.dateKey);
+    let nextDelayAt = 0;
     // Recover without recounting if navigation interrupted the two storage writes.
     if (progress.lastConfirmedSearchId !== state.dailySearch.pendingId) {
-      progress.completed = Math.min(20, progress.completed + 1);
-      progress.lastConfirmedSearchId = state.dailySearch.pendingId;
-      progress.nextSearchAt = progress.completed < 20 ? Date.now() + createDailySearchDelay() : 0;
-      writeValue(DAILY_SEARCH_PROGRESS_KEY, progress);
+      if (customMode) {
+        const nextCompleted = Math.min(target, (state.dailySearch.completedSearches ?? 0) + 1);
+        state.dailySearch.completedSearches = nextCompleted;
+        progress.lastConfirmedSearchId = state.dailySearch.pendingId;
+        nextDelayAt = nextCompleted < target ? Date.now() + createDailySearchDelay() : 0;
+        writeValue(DAILY_SEARCH_PROGRESS_KEY, progress);
+      } else {
+        progress.completed = Math.min(20, progress.completed + 1);
+        progress.lastConfirmedSearchId = state.dailySearch.pendingId;
+        nextDelayAt = progress.completed < 20 ? Date.now() + createDailySearchDelay() : 0;
+        progress.nextSearchAt = nextDelayAt;
+        writeValue(DAILY_SEARCH_PROGRESS_KEY, progress);
+        state.dailySearch.completedSearches = progress.completed;
+      }
+    } else if (!customMode) {
+      state.dailySearch.completedSearches = progress.completed;
+      nextDelayAt = progress.nextSearchAt;
+    } else {
+      nextDelayAt = state.dailySearch.nextSearchAt || 0;
     }
-    state.dailySearch.completedSearches = progress.completed;
-    state.dailySearch.nextSearchAt = progress.nextSearchAt;
+    const completed = state.dailySearch.completedSearches ?? 0;
+    state.dailySearch.nextSearchAt = nextDelayAt;
     state.dailySearch.pendingQuery = null;
     state.dailySearch.pendingId = null;
     state.dailySearch.refillCompletedAt = null;
-    state.phase = progress.completed >= 20 ? "daily-search-completed" : "daily-search-submit";
+    state.phase = completed >= target ? "daily-search-completed" : "daily-search-submit";
     updateDailySearchStep(state, "搜索结果页已确认");
-    appendLog(state, "DAILY_SEARCH_CONFIRMED", { completedSearches: progress.completed, totalSearches: 20 });
-    if (progress.completed >= 20) {
+    appendLog(state, customMode ? "CUSTOM_SEARCH_CONFIRMED" : "DAILY_SEARCH_CONFIRMED", {
+      completedSearches: completed,
+      totalSearches: target,
+    });
+    if (completed >= target) {
       await completeDailySearch(state);
       return;
     }
@@ -2423,7 +2504,7 @@
       status: "completed",
     };
     state.summary = summarizeResults(state.results);
-    if (state.trigger !== "manual") {
+    if (state.trigger !== "manual" && state.trigger !== "custom_search") {
       writeValue(AUTO_DATE_KEY, beijingDateKey());
     }
     appendLog(state, "RUN_FINISHED", state.summary);
@@ -2733,7 +2814,7 @@
         void resumeRun();
         return;
       }
-      if (trigger !== "manual" || !await canRestartRun(current)) {
+      if (!await canRestartRun(current)) {
         renderPanel(current);
         return;
       }
@@ -2745,6 +2826,62 @@
     mountPanel();
     setState(state);
     void resumeRun();
+  }
+
+  async function startCustomSearch(count) {
+    const targetCount = normalizeCustomSearchCount(count);
+    if (!targetCount) {
+      const host = document.getElementById(PANEL_ID);
+      const feedbackEl = host?.shadowRoot?.querySelector('[data-role="custom-search-feedback"]');
+      if (feedbackEl) feedbackEl.textContent = REASON_LABELS.CUSTOM_SEARCH_COUNT_INVALID;
+      return false;
+    }
+    writeValue(CUSTOM_SEARCH_COUNT_KEY, targetCount);
+    try {
+      await initializeTabIdentity();
+    } catch {
+      mountPanel();
+      renderPanel();
+      return false;
+    }
+    const current = getState();
+    if (current?.status === "running") {
+      mountPanel();
+      renderPanel(current);
+      if (ownsRun(current)) {
+        void resumeRun();
+        return false;
+      }
+      if (!await canRestartRun(current)) {
+        renderPanel(current);
+        return false;
+      }
+      const latest = getState();
+      if (latest?.runId !== current.runId || latest?.revision !== current.revision) return false;
+    }
+    const state = createRun("custom_search");
+    const dateKey = beijingDateKey(new Date(state.startedAt));
+    state.phase = "daily-search-open";
+    state.dailySearch = {
+      mode: "custom",
+      targetSearches: targetCount,
+      dateKey,
+      startedAt: Date.now(),
+      completedSearches: 0,
+      nextSearchAt: 0,
+      pendingQuery: null,
+    };
+    state.currentStep = {
+      title: `正在准备主动搜索（0/${targetCount}）`,
+      section: "主动搜索",
+      status: "running",
+      index: 0,
+      total: targetCount,
+    };
+    mountPanel();
+    setState(state);
+    void resumeRun();
+    return true;
   }
 
   function createRewardsFloatingWidget({ hostId, loadPosition = () => null, savePosition = () => {} }) {
@@ -2866,11 +3003,27 @@
     let suppressClick = false;
     let drag = null;
     let side = "right";
-    let orb = { x: viewport().width - SIZE - 24, y: 96 };
+    const initialView = viewport();
+    let needsInitialPlacement = initialView.width <= 0 || initialView.height <= 0;
+    let storedPosition = null;
+    let orb = { x: initialView.width - SIZE - 24, y: 96 };
     let position = { ...orb };
+
+    function placeFromStored(view) {
+      if (!storedPosition) return false;
+      orb = {
+        x: MARGIN + clamp(storedPosition.xRatio, 0, 1) * Math.max(0, view.width - SIZE - MARGIN * 2),
+        y: MARGIN + clamp(storedPosition.yRatio, 0, 1) * Math.max(0, view.height - SIZE - MARGIN * 2),
+      };
+      return true;
+    }
 
     function layout() {
       const view = viewport();
+      if (view.width > 0 && view.height > 0 && needsInitialPlacement && !interacted) {
+        needsInitialPlacement = false;
+        if (!placeFromStored(view)) orb = { x: view.width - SIZE - 24, y: 96 };
+      }
       const size = bounds();
       orb.x = clamp(orb.x, MARGIN, view.width - SIZE - MARGIN);
       orb.y = clamp(orb.y, MARGIN, view.height - SIZE - MARGIN);
@@ -2963,8 +3116,25 @@
     const onKey = (event) => {
       if (event.key === "Escape" && expanded) { event.preventDefault(); close(); }
     };
+    const onVisible = () => {
+      if (typeof document.visibilityState === "string" && document.visibilityState === "hidden") return;
+      ensureVisible();
+    };
     window.addEventListener("keydown", onKey);
     window.addEventListener("resize", layout);
+    window.addEventListener("pageshow", onVisible);
+    document.addEventListener?.("visibilitychange", onVisible);
+    let observer = null;
+    if (typeof MutationObserver === "function" && document.documentElement) {
+      observer = new MutationObserver(() => {
+        if (!destroyed && !host.isConnected) ensureVisible();
+      });
+      try {
+        observer.observe(document.documentElement, { childList: true });
+      } catch {
+        observer = null;
+      }
+    }
     function ensureVisible() {
       if (destroyed) return;
       if (!host.isConnected) document.documentElement.append(host);
@@ -2980,8 +3150,11 @@
       host, root, content, open, close, ensureVisible, setStatus,
       destroy() {
         destroyed = true;
+        observer?.disconnect();
         window.removeEventListener("keydown", onKey);
         window.removeEventListener("resize", layout);
+        window.removeEventListener("pageshow", onVisible);
+        document.removeEventListener?.("visibilitychange", onVisible);
         host.remove();
       },
     };
@@ -2991,10 +3164,12 @@
     try {
       Promise.resolve(loadPosition()).then((stored) => {
         if (destroyed || interacted || !Number.isFinite(stored?.xRatio) || !Number.isFinite(stored?.yRatio)) return;
-        orb = {
-          x: MARGIN + clamp(stored.xRatio, 0, 1) * Math.max(0, viewport().width - SIZE - MARGIN * 2),
-          y: MARGIN + clamp(stored.yRatio, 0, 1) * Math.max(0, viewport().height - SIZE - MARGIN * 2),
-        };
+        storedPosition = { xRatio: stored.xRatio, yRatio: stored.yRatio };
+        const view = viewport();
+        if (view.width > 0 && view.height > 0) {
+          needsInitialPlacement = false;
+          placeFromStored(view);
+        }
         layout();
       }).catch(() => {});
     } catch { /* Fall back to the default corner if saved coordinates are unavailable. */ }
@@ -3002,12 +3177,22 @@
   }
 
   function panelMarkup() {
+    const savedCount = normalizeCustomSearchCount(readValue(CUSTOM_SEARCH_COUNT_KEY, 20)) ?? 20;
     return `
       <div class="brac-body">
         <header><div><small>BING REWARDS v${VERSION}</small><h1>简单积分领取</h1></div><span data-role="status">尚未运行</span></header>
         <div class="brac-schedule"><span>每日首次访问自动执行</span><strong>北京时间 08:00 后</strong></div>
         <p>搜索打卡自动使用随机字符串，无需设置。最后进行 20 次每日搜索，随机停顿 8–15 秒，搜索词来自页面。</p>
         <button class="brac-run" data-role="run" type="button">立即领取</button>
+        <section class="brac-custom-search" aria-label="主动搜索">
+          <small>主动搜索</small>
+          <p class="brac-custom-hint">按日常搜索逻辑执行指定次数（页面随机选词，间隔 8–15 秒）</p>
+          <div class="brac-custom-row">
+            <label class="brac-custom-field"><span>次数</span><input type="number" min="1" max="100" step="1" value="${savedCount}" inputmode="numeric" data-role="custom-search-count" aria-label="主动搜索次数"></label>
+            <button class="brac-secondary" data-role="custom-search-run" type="button">开始搜索</button>
+          </div>
+          <small class="brac-custom-feedback" data-role="custom-search-feedback"></small>
+        </section>
         <section class="brac-progress" data-role="progress" hidden><small data-role="progress-meta"></small><strong data-role="progress-title"></strong></section>
         <section class="brac-summary"><div><small>最近结果</small><strong data-role="summary">完成 0 · 跳过 0 · 失败 0</strong><small data-role="memory">已识别 0 个任务入口</small></div><time data-role="finished"></time></section>
         <div class="brac-results" data-role="results"></div>
@@ -3016,7 +3201,11 @@
   }
 
   function mountPanel() {
-    if (document.getElementById(PANEL_ID)) return;
+    const existing = document.getElementById(PANEL_ID);
+    if (existing) {
+      existing.__rewardsFloatingWidget?.ensureVisible?.();
+      return;
+    }
     const widget = createRewardsFloatingWidget({
       hostId: PANEL_ID,
       loadPosition: () => readValue("bingRewardsFloatingPosition", null),
@@ -3026,13 +3215,29 @@
     style.textContent = `
       .brac-body{padding:20px;color:#162033;background:#f5f7fa;min-height:100%}
       header,.brac-schedule,.brac-summary{display:flex;align-items:center;justify-content:space-between;gap:12px}h1{margin:2px 0 0;font-size:22px}small{display:block;color:#667085;font-size:11px;font-weight:650}header span{border:1px solid #d0d5dd;border-radius:999px;padding:6px 10px;background:#fff;color:#475467;font-size:12px}
-      .brac-schedule,.brac-summary{margin-top:16px;border:1px solid #e4e7ec;border-radius:12px;padding:13px;background:#fff;font-size:12px}.brac-run{width:100%;min-height:44px;margin-top:14px;border:0;border-radius:10px;background:#175cd3;color:#fff;font:inherit;font-weight:700;cursor:pointer}.brac-run:disabled{opacity:.55;cursor:wait}
+      .brac-schedule,.brac-summary,.brac-custom-search{margin-top:14px;border:1px solid #e4e7ec;border-radius:12px;padding:12px 13px;background:#fff;font-size:12px}.brac-run{width:100%;min-height:44px;margin-top:14px;border:0;border-radius:10px;background:#175cd3;color:#fff;font:inherit;font-weight:700;cursor:pointer}.brac-run:disabled,.brac-secondary:disabled{opacity:.55;cursor:wait}
+      .brac-custom-hint{margin:4px 0 0;color:#667085;font-size:11px;line-height:1.4}.brac-custom-row{display:flex;align-items:center;gap:8px;margin-top:9px}.brac-custom-field{display:inline-flex;align-items:center;gap:6px;border:1px solid #d0d5dd;border-radius:8px;padding:5px 9px;background:#f9fafb;color:#344054;font-weight:600}.brac-custom-field input{width:56px;border:0;background:transparent;color:#162033;font:inherit;font-weight:700;text-align:center;outline:none}.brac-secondary{flex:1;min-height:34px;border:1px solid #b2ddff;border-radius:8px;background:#eff8ff;color:#175cd3;font:inherit;font-weight:700;cursor:pointer}.brac-custom-feedback{margin-top:6px;color:#475467;min-height:14px}
       .brac-progress{margin-top:12px;border:1px solid #84adff;border-radius:12px;padding:12px 14px;background:#eff8ff}.brac-progress[hidden]{display:none}.brac-progress strong{display:block;margin-top:4px;color:#1849a9;font-size:14px}.brac-summary strong{display:block;margin:3px 0;font-size:13px}.brac-summary time{color:#667085;font-size:11px}.brac-results{display:grid;gap:8px;margin-top:14px}.brac-item{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;border-left:3px solid #98a2b3;padding:8px 9px;background:#fff;font-size:11px}.brac-item[data-outcome="COMPLETED"]{border-left-color:#079455}.brac-item[data-outcome="FAILED"]{border-left-color:#d92d20}.brac-item strong{display:block;font-size:12px}.brac-item small{margin-top:3px}.brac-outcome{flex:none;color:#475467}
       .brac-logs{margin-top:14px;border:1px solid #e4e7ec;border-radius:10px;padding:10px;background:#fff;font-size:12px}.brac-logs summary{cursor:pointer;font-weight:700}.brac-logs pre{overflow:auto;max-height:220px;margin:10px 0 0;white-space:pre-wrap;color:#475467;font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
     `;
     widget.root.append(style);
     widget.content.innerHTML = panelMarkup();
     widget.root.querySelector('[data-role="run"]').addEventListener("click", () => startRun("manual"));
+    const countInput = widget.root.querySelector('[data-role="custom-search-count"]');
+    const searchButton = widget.root.querySelector('[data-role="custom-search-run"]');
+    const searchFeedback = widget.root.querySelector('[data-role="custom-search-feedback"]');
+    countInput?.addEventListener("change", () => {
+      const valid = normalizeCustomSearchCount(countInput.value);
+      if (valid) {
+        countInput.value = String(valid);
+        writeValue(CUSTOM_SEARCH_COUNT_KEY, valid);
+        if (searchFeedback) searchFeedback.textContent = "";
+      }
+    });
+    searchButton?.addEventListener("click", () => {
+      if (searchFeedback) searchFeedback.textContent = "";
+      void startCustomSearch(countInput?.value);
+    });
   }
 
   function renderPanel(state = getState()) {
@@ -3045,13 +3250,21 @@
     const memory = readValue(MEMORY_KEY, {});
     const status = root.querySelector('[data-role="status"]');
     const runButton = root.querySelector('[data-role="run"]');
+    const customCountInput = root.querySelector('[data-role="custom-search-count"]');
+    const customRunButton = root.querySelector('[data-role="custom-search-run"]');
     const progress = root.querySelector('[data-role="progress"]');
+    const locked = Boolean(tabIdentityError || (running && ownsRun(state)));
     status.textContent = tabIdentityError || (running && !ownsRun(state)
       ? state.ownerTabId ? "任务由另一个标签页执行" : "旧版本任务需手动重新开始"
       : running ? "执行中" : state?.status === "completed" ? "执行完成" :
       state?.status === "aborted" ? "异常结束" : "尚未运行");
-    runButton.disabled = Boolean(tabIdentityError || (running && ownsRun(state)));
-    runButton.textContent = running && !ownsRun(state) ? "原标签页关闭后重新开始" : running ? "正在领取…" : "立即领取";
+    runButton.disabled = locked;
+    runButton.textContent = running && !ownsRun(state) ? "原标签页关闭后重新开始" : running ? "正在运行…" : "立即领取";
+    if (customCountInput) customCountInput.disabled = locked;
+    if (customRunButton) {
+      customRunButton.disabled = locked;
+      customRunButton.textContent = running ? "执行中…" : "开始搜索";
+    }
     progress.hidden = !running;
     root.querySelector('[data-role="progress-meta"]').textContent = running
       ? `${state.currentStep?.section || "积分任务"} · ${state.currentStep?.index ?? state.index ?? 0}/${state.currentStep?.total ?? state.catalog?.length ?? 0}`
@@ -3095,28 +3308,62 @@
       : "暂无日志";
   }
 
+  let automaticScheduleAttached = false;
+
   function scheduleAutomaticRun() {
-    const attempt = () => {
+    const attempt = async () => {
       const state = getState();
+      if (location.hostname === "rewards.bing.com" || state?.status === "running") {
+        mountPanel();
+        renderPanel(state);
+      }
       if (state?.status === "running") {
-        void resumeRun();
+        if (ownsRun(state)) {
+          void resumeRun();
+          return;
+        }
+        const canTakeOver = await canRestartRun(state);
+        if (!canTakeOver) return;
+        if (location.hostname === "rewards.bing.com" && isAfterBeijingRunTime() &&
+            readValue(AUTO_DATE_KEY, null) !== beijingDateKey()) {
+          void startRun("automatic");
+        }
         return;
       }
       if (location.hostname === "rewards.bing.com" && isAfterBeijingRunTime() &&
-          readValue(AUTO_DATE_KEY, null) !== beijingDateKey()) startRun("automatic");
+          readValue(AUTO_DATE_KEY, null) !== beijingDateKey()) {
+        void startRun("automatic");
+      }
     };
-    attempt();
-    const shifted = new Date(Date.now() + 8 * 60 * 60 * 1000);
-    const next = new Date(shifted);
-    next.setUTCHours(8, 0, 0, 0);
-    if (next <= shifted) next.setUTCDate(next.getUTCDate() + 1);
-    setTimeout(attempt, next.getTime() - shifted.getTime());
+    const scheduleNext = () => {
+      const shifted = new Date(Date.now() + 8 * 60 * 60 * 1000);
+      const next = new Date(shifted);
+      next.setUTCHours(8, 0, 0, 0);
+      if (next <= shifted) next.setUTCDate(next.getUTCDate() + 1);
+      setTimeout(() => {
+        void attempt();
+        scheduleNext();
+      }, Math.max(1000, next.getTime() - shifted.getTime()));
+    };
+    void attempt();
+    if (!automaticScheduleAttached) {
+      automaticScheduleAttached = true;
+      scheduleNext();
+      const onWake = () => {
+        if (typeof document.visibilityState === "string" && document.visibilityState === "hidden") return;
+        void attempt();
+      };
+      window.addEventListener?.("pageshow", onWake);
+      window.addEventListener?.("focus", onWake);
+      document.addEventListener?.("visibilitychange", onWake);
+    }
   }
 
   const testApi = {
     initializeTabIdentity,
     canRestartRun,
     createRandomSearchQuery,
+    normalizeCustomSearchCount,
     normalizeDailySearchProgress,
     createDailySearchDelay,
     selectDailySearchQuery,
@@ -3137,6 +3384,10 @@
     collectDashboardEntries,
     activateRewardsButton,
     createRun,
+    startRun,
+    startCustomSearch,
+    scheduleAutomaticRun,
+    mountPanel,
     executeCatalog,
     resumePhase,
     findNewQuestEntries,
@@ -3151,15 +3402,40 @@
   }
 
   GM_registerMenuCommand("Bing Rewards：立即领取", () => startRun("manual"));
-  void initializeTabIdentity().then(() => {
-    const initialState = getState();
-    if (location.hostname === "rewards.bing.com" || initialState?.status === "running") {
-      mountPanel();
-      renderPanel(initialState);
-    }
-    scheduleAutomaticRun();
-  }).catch(() => {
-    mountPanel();
-    renderPanel();
+  GM_registerMenuCommand("Bing Rewards：主动搜索", () => {
+    const savedCount = normalizeCustomSearchCount(readValue(CUSTOM_SEARCH_COUNT_KEY, 20)) ?? 20;
+    const answer = typeof prompt === "function"
+      ? prompt("请输入要执行的主动搜索次数（1–100）：", String(savedCount))
+      : String(savedCount);
+    if (answer === null) return;
+    void startCustomSearch(answer);
   });
+
+  // Mount immediately on Rewards or active runs so cold-start GM_getTab latency never hides the orb.
+  const bootState = getState();
+  if (location.hostname === "rewards.bing.com" || bootState?.status === "running") {
+    mountPanel();
+    renderPanel(bootState);
+  }
+
+  const bootstrap = (attempt = 0) => {
+    void initializeTabIdentity().then(() => {
+      const initialState = getState();
+      if (location.hostname === "rewards.bing.com" || initialState?.status === "running") {
+        mountPanel();
+        renderPanel(initialState);
+      }
+      scheduleAutomaticRun();
+    }).catch(() => {
+      if (attempt < 3 && typeof GM_getTab === "function" && typeof GM_saveTab === "function") {
+        setTimeout(() => bootstrap(attempt + 1), (attempt + 1) * 800);
+        return;
+      }
+      if (location.hostname === "rewards.bing.com" || getState()?.status === "running") {
+        mountPanel();
+        renderPanel();
+      }
+    });
+  };
+  bootstrap();
 })();

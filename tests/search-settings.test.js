@@ -84,7 +84,10 @@ function popup({ embedded = false } = {}) {
 
 test("the popup explains automatic random search without a settings form", () => {
   assert.match(html, /搜索打卡自动使用随机字符串，无需设置。/);
-  assert.doesNotMatch(html, /<form\b|<input\b|search-settings|search-query|保存的搜索词/);
+  assert.doesNotMatch(html, /<form\b|search-settings|search-query|保存的搜索词/);
+  const inputs = [...html.matchAll(/<input\b[^>]*>/g)].map(match => match[0]);
+  assert.equal(inputs.length, 1);
+  assert.match(inputs[0], /id="custom-search-count"/);
 });
 
 test("opening and refreshing the popup never reads or writes the obsolete search query", async () => {

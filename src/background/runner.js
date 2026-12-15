@@ -4,7 +4,7 @@ import { classifyEntry } from "../shared/task-policy.js";
 import { rememberTask, taskMemoryKey } from "../shared/task-memory.js";
 import { createRandomSearchQuery } from "../shared/search-query.js";
 import { extractExploreSearchQueries } from "../shared/explore-search.js";
-import { normalizeDailySearchProgress } from "../shared/daily-search.js";
+import { normalizeCustomSearchCount, normalizeDailySearchProgress } from "../shared/daily-search.js";
 
 function serializeError(error) {
   if (error instanceof Error) return error.message;
@@ -381,10 +381,155 @@ export function createClaimRunner({
     return run;
   };
 
+  const executeCustomSearch = async (targetCount, context = {}) => {
+    const startedAt = now();
+    const runDateKey = beijingDateKey(startedAt);
+    const run = {
+      runId: `custom-search-${startedAt.getTime()}`,
+      trigger: "custom_search",
+      status: "running",
+      startedAt: startedAt.toISOString(),
+      finishedAt: null,
+      phase: "custom-search",
+      progress: { current: 0, total: targetCount },
+      currentStep: {
+        title: `主动搜索 0/${targetCount}`,
+        section: "主动搜索",
+        status: "running",
+        index: 0,
+        total: targetCount,
+      },
+      results: [],
+      summary: { total: 0, completed: 0, skipped: 0, failed: 0 },
+    };
+
+    await storage.set({ currentRun: run });
+    if (typeof driver.showProgress === "function") {
+      try {
+        await driver.showProgress(context);
+      } catch (error) {
+        logger.warn("[Rewards Auto Claim] PROGRESS_PANEL_FAILED", serializeError(error));
+      }
+    }
+
+    const stored = await storage.get(["dailySearchProgress"]);
+    let dailySearchProgress = normalizeDailySearchProgress(stored.dailySearchProgress, runDateKey);
+    let completedSearches = 0;
+    const searchStartedAt = startedAt.getTime();
+    const result = {
+      scope: "entry",
+      section: "主动搜索",
+      title: `主动搜索 0/${targetCount}`,
+      completedSearches: 0,
+      targetSearches: targetCount,
+      pointsVerified: false,
+      rewardPoints: null,
+    };
+
+    try {
+      if (typeof driver.runDailySearches !== "function") {
+        throw new Error("SEARCH_SUBMIT_UNAVAILABLE");
+      }
+      if (beijingDateKey(now()) !== runDateKey) throw new Error("DAILY_SEARCH_DATE_CHANGED");
+
+      const searchResult = await driver.runDailySearches({
+        ...context,
+        mode: "custom",
+        targetCount,
+        dateKey: runDateKey,
+        progress: { dateKey: runDateKey, completed: 0, queries: dailySearchProgress.queries },
+        async onProgress(progress) {
+          const nextCompleted = Number.isInteger(progress?.completed) ? progress.completed : completedSearches;
+          completedSearches = Math.max(completedSearches, Math.min(targetCount, nextCompleted));
+          // Merge newly used terms for same-day deduplication without altering daily 20/20 count.
+          dailySearchProgress = normalizeDailySearchProgress(
+            { dateKey: runDateKey, completed: dailySearchProgress.completed, queries: progress?.queries ?? dailySearchProgress.queries },
+            runDateKey,
+          );
+          run.progress.current = completedSearches;
+          run.currentStep = {
+            title: `主动搜索 ${completedSearches}/${targetCount}`,
+            section: "主动搜索",
+            status: "running",
+            index: completedSearches,
+            total: targetCount,
+          };
+          await storage.set({ currentRun: run, dailySearchProgress });
+        },
+      });
+      if (searchResult?.reason !== "CUSTOM_SEARCH_COMPLETED" || completedSearches !== targetCount) {
+        throw new Error("CUSTOM_SEARCH_NOT_CONFIRMED");
+      }
+      Object.assign(result, searchResult, { outcome: "COMPLETED" });
+      run.currentStep.status = "completed";
+      logger.info("[Rewards Auto Claim] CUSTOM_SEARCH_FINISHED", result);
+
+      if (context.targetTabId && typeof driver.restore === "function") {
+        run.phase = "returning";
+        run.currentStep = {
+          title: "正在返回积分页面",
+          section: "运行状态",
+          status: "running",
+          index: completedSearches,
+          total: targetCount,
+        };
+        await storage.set({ currentRun: run, dailySearchProgress });
+        try {
+          await driver.restore(context);
+        } catch (error) {
+          logger.warn("[Rewards Auto Claim] RESTORE_FAILED", serializeError(error));
+        }
+      }
+      run.status = "completed";
+    } catch (error) {
+      Object.assign(result, {
+        outcome: "FAILED",
+        reason: serializeError(error),
+        completedSearches,
+      });
+      run.currentStep.status = "failed";
+      run.status = "completed";
+      logger.warn(`[Rewards Auto Claim] CUSTOM_SEARCH_FAILED: ${result.reason}`);
+    } finally {
+      try {
+        await driver.cleanup();
+      } catch (error) {
+        logger.warn("[Rewards Auto Claim] CLEANUP_FAILED", serializeError(error));
+      }
+    }
+
+    result.title = `主动搜索 ${completedSearches}/${targetCount}`;
+    result.durationMs = now().getTime() - searchStartedAt;
+    run.results.push(result);
+    run.progress.current = completedSearches;
+    run.finishedAt = now().toISOString();
+    run.phase = "finished";
+    run.currentStep = {
+      title: result.outcome === "COMPLETED"
+        ? `主动搜索已完成（${completedSearches}/${targetCount}）`
+        : `主动搜索已停止（${completedSearches}/${targetCount}）`,
+      section: "主动搜索",
+      status: result.outcome === "COMPLETED" ? "completed" : "failed",
+    };
+    run.summary = summarizeResults(run.results);
+    await storage.set({ currentRun: null, lastRun: run, dailySearchProgress });
+    logger.info("[Rewards Auto Claim] CUSTOM_SEARCH_RUN_FINISHED", run.summary);
+    return run;
+  };
+
   return {
     run(trigger = "manual", context = {}) {
       if (activeRun) return activeRun;
       activeRun = execute(trigger, context).finally(() => {
+        activeRun = null;
+      });
+      return activeRun;
+    },
+    runCustomSearch(count, context = {}) {
+      const targetCount = normalizeCustomSearchCount(count);
+      if (!targetCount) return Promise.reject(new Error("CUSTOM_SEARCH_COUNT_INVALID"));
+      if (activeRun) return activeRun;
+      activeRun = executeCustomSearch(targetCount, context).finally(() => {
         activeRun = null;
       });
       return activeRun;

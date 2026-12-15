@@ -40,6 +40,9 @@ const REASON_LABELS = {
   DAILY_SEARCH_TERMS_UNAVAILABLE: "未从页面获取到新的搜索词，请打开 Bing 首页后重试",
   DAILY_SEARCH_DATE_CHANGED: "搜索期间已跨日，请重新运行以开始新一天的搜索",
   DAILY_SEARCH_NOT_CONFIRMED: "尚未确认完成今日 20 次搜索，请重新运行以继续剩余次数",
+  CUSTOM_SEARCH_COMPLETED: "本次主动搜索已全部提交并确认结果页，到账以 Rewards 页面为准",
+  CUSTOM_SEARCH_COUNT_INVALID: "请输入 1–100 之间的整数搜索次数",
+  CUSTOM_SEARCH_NOT_CONFIRMED: "尚未确认完成本次设定的主动搜索次数，请重试",
   IMAGE_PUZZLE: "可自动完成的滑块拼图",
   PUZZLE_COMPLETED: "拼图已完成并确认",
   PUZZLE_LAYOUT_UNSUPPORTED: "拼图尚未加载或布局不受支持",
@@ -82,11 +85,14 @@ export function buildPopupModel({ currentRun, lastRun, taskMemory }) {
   }
 
   let statusLabel = "尚未运行";
-  if (active && currentRun.progress?.total > 0) {
+  if (active && currentRun.phase === "custom-search" && currentRun.progress?.total > 0) {
+    statusLabel = `正在搜索 ${currentRun.progress.current}/${currentRun.progress.total}`;
+  } else if (active && currentRun.progress?.total > 0) {
     statusLabel = `正在领取 ${currentRun.progress.current}/${currentRun.progress.total}`;
   } else if (active) statusLabel = "正在读取任务";
-  else if (lastRun?.status === "completed") statusLabel = "上次领取已完成";
-  else if (lastRun?.status === "aborted") statusLabel = "上次运行异常结束";
+  else if (lastRun?.status === "completed") {
+    statusLabel = lastRun.trigger === "custom_search" ? "上次搜索已完成" : "上次领取已完成";
+  } else if (lastRun?.status === "aborted") statusLabel = "上次运行异常结束";
 
   const step = currentRun?.currentStep;
   const stepCurrent = step?.index ?? currentRun?.progress?.current ?? 0;

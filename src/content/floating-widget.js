@@ -118,11 +118,27 @@ function createRewardsFloatingWidget({ hostId, loadPosition = () => null, savePo
   let suppressClick = false;
   let drag = null;
   let side = "right";
-  let orb = { x: viewport().width - SIZE - 24, y: 96 };
+  const initialView = viewport();
+  let needsInitialPlacement = initialView.width <= 0 || initialView.height <= 0;
+  let storedPosition = null;
+  let orb = { x: initialView.width - SIZE - 24, y: 96 };
   let position = { ...orb };
+
+  function placeFromStored(view) {
+    if (!storedPosition) return false;
+    orb = {
+      x: MARGIN + clamp(storedPosition.xRatio, 0, 1) * Math.max(0, view.width - SIZE - MARGIN * 2),
+      y: MARGIN + clamp(storedPosition.yRatio, 0, 1) * Math.max(0, view.height - SIZE - MARGIN * 2),
+    };
+    return true;
+  }
 
   function layout() {
     const view = viewport();
+    if (view.width > 0 && view.height > 0 && needsInitialPlacement && !interacted) {
+      needsInitialPlacement = false;
+      if (!placeFromStored(view)) orb = { x: view.width - SIZE - 24, y: 96 };
+    }
     const size = bounds();
     orb.x = clamp(orb.x, MARGIN, view.width - SIZE - MARGIN);
     orb.y = clamp(orb.y, MARGIN, view.height - SIZE - MARGIN);
@@ -215,8 +231,25 @@ function createRewardsFloatingWidget({ hostId, loadPosition = () => null, savePo
   const onKey = (event) => {
     if (event.key === "Escape" && expanded) { event.preventDefault(); close(); }
   };
+  const onVisible = () => {
+    if (typeof document.visibilityState === "string" && document.visibilityState === "hidden") return;
+    ensureVisible();
+  };
   window.addEventListener("keydown", onKey);
   window.addEventListener("resize", layout);
+  window.addEventListener("pageshow", onVisible);
+  document.addEventListener?.("visibilitychange", onVisible);
+  let observer = null;
+  if (typeof MutationObserver === "function" && document.documentElement) {
+    observer = new MutationObserver(() => {
+      if (!destroyed && !host.isConnected) ensureVisible();
+    });
+    try {
+      observer.observe(document.documentElement, { childList: true });
+    } catch {
+      observer = null;
+    }
+  }
   function ensureVisible() {
     if (destroyed) return;
     if (!host.isConnected) document.documentElement.append(host);
@@ -232,8 +265,11 @@ function createRewardsFloatingWidget({ hostId, loadPosition = () => null, savePo
     host, root, content, open, close, ensureVisible, setStatus,
     destroy() {
       destroyed = true;
+      observer?.disconnect();
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("resize", layout);
+      window.removeEventListener("pageshow", onVisible);
+      document.removeEventListener?.("visibilitychange", onVisible);
       host.remove();
     },
   };
@@ -243,10 +279,12 @@ function createRewardsFloatingWidget({ hostId, loadPosition = () => null, savePo
   try {
     Promise.resolve(loadPosition()).then((stored) => {
       if (destroyed || interacted || !Number.isFinite(stored?.xRatio) || !Number.isFinite(stored?.yRatio)) return;
-      orb = {
-        x: MARGIN + clamp(stored.xRatio, 0, 1) * Math.max(0, viewport().width - SIZE - MARGIN * 2),
-        y: MARGIN + clamp(stored.yRatio, 0, 1) * Math.max(0, viewport().height - SIZE - MARGIN * 2),
-      };
+      storedPosition = { xRatio: stored.xRatio, yRatio: stored.yRatio };
+      const view = viewport();
+      if (view.width > 0 && view.height > 0) {
+        needsInitialPlacement = false;
+        placeFromStored(view);
+      }
       layout();
     }).catch(() => {});
   } catch { /* Fall back to the default corner if saved coordinates are unavailable. */ }

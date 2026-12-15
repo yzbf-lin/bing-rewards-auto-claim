@@ -1,6 +1,8 @@
 import { buildPopupModel } from "./model.js";
 
 const runButton = document.querySelector("#run-button");
+const customSearchCount = document.querySelector("#custom-search-count");
+const customSearchButton = document.querySelector("#custom-search-button");
 const statusBadge = document.querySelector("#status-badge");
 const summaryText = document.querySelector("#summary-text");
 const memoryText = document.querySelector("#memory-text");
@@ -16,6 +18,12 @@ const liveProgress = document.querySelector("#live-progress");
 const liveProgressMeta = document.querySelector("#live-progress-meta");
 const liveProgressTitle = document.querySelector("#live-progress-title");
 let availableUpdate = null;
+let customCountInitialized = false;
+
+function parseCustomSearchCount(value) {
+  const parsed = Number(String(value ?? "").trim());
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 100 ? parsed : null;
+}
 
 document.body.classList.toggle(
   "embedded",
@@ -55,7 +63,12 @@ function resultItem(result) {
 function render(model) {
   statusBadge.textContent = model.statusLabel;
   runButton.disabled = model.actionDisabled;
-  runButton.textContent = model.actionDisabled ? "正在领取…" : "立即领取";
+  runButton.textContent = model.actionDisabled ? "正在运行…" : "立即领取";
+  if (customSearchCount) customSearchCount.disabled = model.actionDisabled;
+  if (customSearchButton) {
+    customSearchButton.disabled = model.actionDisabled;
+    customSearchButton.textContent = model.actionDisabled ? "执行中…" : "开始搜索";
+  }
   summaryText.textContent = model.summaryText;
   memoryText.textContent = model.memoryText;
   finishedAt.textContent = model.finishedAt
@@ -104,7 +117,14 @@ async function refresh() {
     "lastRun",
     "taskMemory",
     "updateStatus",
+    "customSearchCount",
   ]);
+  if (customSearchCount && !customCountInitialized) {
+    const saved = parseCustomSearchCount(state.customSearchCount);
+    if (saved) customSearchCount.value = String(saved);
+    else if (!customSearchCount.value) customSearchCount.value = "20";
+    customCountInitialized = true;
+  }
   render(buildPopupModel(state));
   renderUpdate(state.updateStatus);
 }
@@ -112,6 +132,7 @@ async function refresh() {
 runButton.addEventListener("click", async () => {
   feedback.textContent = "正在启动领取任务…";
   runButton.disabled = true;
+  if (customSearchButton) customSearchButton.disabled = true;
   try {
     const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
     const response = await chrome.runtime.sendMessage({
@@ -122,6 +143,40 @@ runButton.addEventListener("click", async () => {
     feedback.textContent = "任务已启动，请在页面右上角查看实时进度。";
   } catch (error) {
     feedback.textContent = `运行失败：${error.message}`;
+  }
+  await refresh();
+});
+
+customSearchCount?.addEventListener("change", () => {
+  const count = parseCustomSearchCount(customSearchCount.value);
+  if (count) {
+    customSearchCount.value = String(count);
+    chrome.storage.local.set({ customSearchCount: count }).catch(() => {});
+  }
+});
+
+customSearchButton?.addEventListener("click", async () => {
+  const count = parseCustomSearchCount(customSearchCount?.value);
+  if (!count) {
+    feedback.textContent = "请输入 1–100 之间的整数搜索次数。";
+    return;
+  }
+  feedback.textContent = `正在启动主动搜索（${count} 次）…`;
+  runButton.disabled = true;
+  customSearchButton.disabled = true;
+  if (customSearchCount) customSearchCount.disabled = true;
+  try {
+    await chrome.storage.local.set({ customSearchCount: count });
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const response = await chrome.runtime.sendMessage({
+      type: "RUN_CUSTOM_SEARCH",
+      count,
+      targetTabId: activeTab?.id,
+    });
+    if (!response?.ok) throw new Error(response?.error || "启动失败");
+    feedback.textContent = `已启动主动搜索（共 ${count} 次），请在页面右上角查看进度。`;
+  } catch (error) {
+    feedback.textContent = `启动失败：${error.message}`;
   }
   await refresh();
 });

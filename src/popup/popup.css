@@ -151,6 +151,79 @@ h1 {
   opacity: 0.55;
 }
 
+.custom-search-card {
+  margin-top: 12px;
+  border: 1px solid #e4e7ec;
+  border-radius: 12px;
+  padding: 12px 14px;
+  background: #fff;
+}
+
+.custom-search-hint {
+  margin: 0;
+  color: #667085;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.custom-search-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.custom-search-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid #d0d5dd;
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: #f9fafb;
+  color: #344054;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.custom-search-field input {
+  width: 64px;
+  border: 0;
+  background: transparent;
+  color: #162033;
+  font: inherit;
+  font-weight: 700;
+  text-align: center;
+  outline: none;
+}
+
+.secondary-button {
+  flex: 1;
+  min-height: 36px;
+  border: 1px solid #b2ddff;
+  border-radius: 8px;
+  background: #eff8ff;
+  color: #175cd3;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.secondary-button:hover:not(:disabled) {
+  background: #d1e9ff;
+}
+
+.secondary-button:focus-visible {
+  outline: 3px solid #84adff;
+  outline-offset: 2px;
+}
+
+.secondary-button:disabled {
+  cursor: wait;
+  opacity: 0.55;
+}
+
 .feedback {
   min-height: 18px;
   margin: 8px 2px 0;

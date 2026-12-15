@@ -1,4 +1,9 @@
 // Keep each helper self-contained: the userscript embeds these functions verbatim.
+export function normalizeCustomSearchCount(value) {
+  const parsed = typeof value === "number" ? value : Number(String(value ?? "").trim());
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 100 ? parsed : null;
+}
+
 export function normalizeDailySearchProgress(saved, dateKey) {
   const result = { dateKey, completed: 0, queries: [] };
   if (!saved || saved.dateKey !== dateKey) return result;
